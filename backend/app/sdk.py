@@ -564,6 +564,11 @@ class ReviewEngine:
         result: ReviewResult | None = None
         disposition: RoundDisposition | None = None
         continuation: ContinuationDecision | None = None
+        # Track active findings across rounds within the same `review(max_rounds=N)` call
+        # so Round 2+ can never silently drop a finding surfaced in Round 1.
+        round_prior_findings: list[StoredFinding] = list(previous_findings)
+        round_prior_sha: str | None = previous_sha
+        round_reconcile: bool = bool(is_incremental and previous_findings)
 
         for round_idx in range(max_rounds):
             try:
@@ -599,14 +604,14 @@ class ReviewEngine:
 
             target_rev = (task.local_snapshot_sha or task.pr_head_sha) if task else round_plan.target_revision
             diff_state = (
-                diff_modified_ranges(str(repo), previous_sha, target_rev)
-                if (is_incremental and previous_findings and previous_sha and target_rev and previous_sha != target_rev)
+                diff_modified_ranges(str(repo), round_prior_sha, target_rev)
+                if (round_reconcile and round_prior_findings and round_prior_sha and target_rev and round_prior_sha != target_rev)
                 else None
             )
             disposition = compute_round_disposition(
                 result,
-                is_incremental=is_incremental,
-                previous_findings=previous_findings,
+                is_incremental=round_reconcile,
+                previous_findings=round_prior_findings,
                 diff_state=diff_state,
             )
             continuation = evaluate_continuation(
@@ -618,6 +623,33 @@ class ReviewEngine:
             )
             if not continuation.should_continue:
                 break
+
+            # Carry forward all unresolved findings (current round + retained unverified)
+            # into the next round's reconciliation baseline within this call.
+            next_prior: list[StoredFinding] = []
+            seen_keys: set[tuple[str, int | None]] = set()
+            for rf in result.findings:
+                fp = compute_fingerprint(rf.path, rf.category, rf.summary)
+                key = (fp, rf.line if (rf.line is not None and rf.line > 0) else None)
+                sf = StoredFinding(
+                    severity=rf.severity,
+                    path=rf.path or '',
+                    line=rf.line,
+                    summary=rf.summary,
+                    fingerprint=fp,
+                )
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    next_prior.append(sf)
+            for uf in disposition.unverified_findings:
+                uf_fp = uf.fingerprint or compute_fingerprint(uf.path, '', uf.summary)
+                uf_key = (uf_fp, uf.line if (uf.line is not None and uf.line > 0) else None)
+                if uf_key not in seen_keys:
+                    seen_keys.add(uf_key)
+                    next_prior.append(uf)
+            round_prior_findings = next_prior
+            round_prior_sha = target_rev
+            round_reconcile = bool(next_prior)
 
         # Build final report
         if result is None:

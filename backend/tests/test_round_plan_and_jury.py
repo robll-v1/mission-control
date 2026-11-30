@@ -517,3 +517,276 @@ def test_mcp_and_rest_api_blind_jury_integration(git_repo, tmp_path, isolated_co
         api_app_mod.app.dependency_overrides.clear()
         service.shutdown()
         db.close()
+
+
+# ── Regression tests from Codex GPT-6.1 audit & live E2E dogfooding ──────
+
+
+def test_merge_jury_findings_does_not_falsely_merge_distinct_nearby_bugs():
+    """Codex P2 repro: unrelated nearby bugs AND distant identical-title bugs must stay separate."""
+    fa = [
+        ReviewFinding(severity='high', category='security', path='app.py', line=10, summary='SQL injection in query builder'),
+        ReviewFinding(severity='medium', category='security', path='app.py', line=12, summary='Unvalidated user input'),
+    ]
+    fb = [
+        ReviewFinding(severity='high', category='security', path='app.py', line=14, summary='Credentials exposed in error log'),
+        ReviewFinding(severity='medium', category='security', path='app.py', line=240, summary='Unvalidated user input'),
+    ]
+    merged = merge_jury_findings('codex', fa, 'claude-code', fb)
+    assert len(merged) == 4
+    assert [r for _, r in merged] == [['codex'], ['codex'], ['claude-code'], ['claude-code']]
+
+
+def test_blind_jury_never_returns_clear_when_one_juror_fails_or_is_inconclusive(
+    git_repo, tmp_path, isolated_config
+):
+    """Codex P1 repro: 1 juror failing or returning inconclusive must never produce passed=True."""
+    db, mission, artifacts, worktrees, contexts, task = _make_jury_env(git_repo, tmp_path)
+    try:
+        clear_payload = {'verdict': 'clear', 'summary': 'Looks clean.', 'findings': []}
+        # Case 1: juror A clear, juror B exits non-zero
+        adapters_fail = {
+            'codex': _FakeAdapter('codex', _emit_text(clear_payload)),
+            'claude-code': _FakeAdapter('claude-code', 'import sys; sys.stderr.write("crash\\n"); sys.exit(2)'),
+        }
+        execution = ExecutionService(
+            db=db, mission=mission, adapters=adapters_fail, worktrees=worktrees, artifacts=artifacts, contexts=contexts,
+        )
+        jury = BlindJuryService(
+            db=db,
+            mission=mission,
+            worktrees=worktrees,
+            artifacts=artifacts,
+            contexts=contexts,
+            adapters=adapters_fail,
+            execution=execution,
+            detect_all_fn=lambda: [SimpleNamespace(name='codex'), SimpleNamespace(name='claude-code')],
+        )
+        res = jury.run_jury_sync(task.id, falsify_disagreements=False, timeout_sec=15.0)
+        assert res['ok'] is True
+        assert res['verdict'] == 'inconclusive'
+        assert res['passed'] is False
+        assert 'claude-code' in res['juror_errors']
+        assert 'Incomplete review' in res['summary']
+
+        # Case 2: juror A clear, juror B prints "clear" JSON on stdout BUT exits non-zero
+        adapters_nonzero_with_text = {
+            'codex': _FakeAdapter('codex', _emit_text(clear_payload)),
+            'claude-code': _FakeAdapter(
+                'claude-code',
+                _emit_text(clear_payload) + '; import sys; sys.exit(1)',
+            ),
+        }
+        jury_nz = BlindJuryService(
+            db=db,
+            mission=mission,
+            worktrees=worktrees,
+            artifacts=artifacts,
+            contexts=contexts,
+            adapters=adapters_nonzero_with_text,
+            execution=execution,
+            detect_all_fn=lambda: [SimpleNamespace(name='codex'), SimpleNamespace(name='claude-code')],
+        )
+        res_nz = jury_nz.run_jury_sync(task.id, falsify_disagreements=False, timeout_sec=15.0)
+        assert res_nz['ok'] is True
+        assert res_nz['verdict'] == 'inconclusive'
+        assert res_nz['passed'] is False
+        assert 'claude-code' in res_nz['juror_errors']
+
+        # Case 3: juror A clear, juror B outputs empty text (parsed as inconclusive)
+        adapters_empty = {
+            'codex': _FakeAdapter('codex', _emit_text(clear_payload)),
+            'claude-code': _FakeAdapter('claude-code', 'pass'),
+        }
+        jury2 = BlindJuryService(
+            db=db,
+            mission=mission,
+            worktrees=worktrees,
+            artifacts=artifacts,
+            contexts=contexts,
+            adapters=adapters_empty,
+            execution=execution,
+            detect_all_fn=lambda: [SimpleNamespace(name='codex'), SimpleNamespace(name='claude-code')],
+        )
+        res2 = jury2.run_jury_sync(task.id, falsify_disagreements=False, timeout_sec=15.0)
+        assert res2['ok'] is True
+        assert res2['verdict'] == 'inconclusive'
+        assert res2['passed'] is False
+    finally:
+        db.close()
+
+
+def test_blind_jury_fails_honestly_and_cleans_first_worktree_if_second_isolation_fails(
+    git_repo, tmp_path, isolated_config, monkeypatch
+):
+    """Codex P2 repro: worktree isolation failure must not fall back to shared primary_wt or leak wt_a."""
+    db, mission, artifacts, worktrees, contexts, task = _make_jury_env(git_repo, tmp_path)
+    try:
+        adapters = {
+            'codex': _FakeAdapter('codex', _emit_text({'verdict': 'clear', 'summary': 'ok', 'findings': []})),
+            'claude-code': _FakeAdapter('claude-code', _emit_text({'verdict': 'clear', 'summary': 'ok', 'findings': []})),
+        }
+        execution = ExecutionService(
+            db=db, mission=mission, adapters=adapters, worktrees=worktrees, artifacts=artifacts, contexts=contexts,
+        )
+        jury = BlindJuryService(
+            db=db,
+            mission=mission,
+            worktrees=worktrees,
+            artifacts=artifacts,
+            contexts=contexts,
+            adapters=adapters,
+            execution=execution,
+            detect_all_fn=lambda: [SimpleNamespace(name='codex'), SimpleNamespace(name='claude-code')],
+        )
+        real_create = jury._create_ephemeral_worktree
+        created_paths: list[str] = []
+        calls = {'n': 0}
+
+        def _fail_second(t, rev, suffix):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                p, ok, err = real_create(t, rev, suffix)
+                if p:
+                    created_paths.append(p)
+                return p, ok, err
+            return '', False, 'simulated git worktree add failure'
+
+        monkeypatch.setattr(jury, '_create_ephemeral_worktree', _fail_second)
+        res = jury.run_jury_sync(task.id, falsify_disagreements=False, timeout_sec=15.0)
+        assert res['ok'] is False
+        assert 'isolated worktree' in (res.get('error') or '').lower()
+        assert len(created_paths) == 1
+        assert not Path(created_paths[0]).exists(), 'first ephemeral worktree leaked after second failed'
+    finally:
+        db.close()
+
+
+def test_sdk_multi_round_carries_forward_round_1_findings_into_round_2(
+    git_repo, tmp_path, isolated_config, monkeypatch
+):
+    """Codex P1 repro: fresh repo with max_rounds=2 must not lose Round 1 findings when Round 2 returns clear."""
+    (git_repo / 'app.py').write_text('def f(x):\n    return eval(x)\n', encoding='utf-8')
+    engine = ReviewEngine(
+        db_path=str(tmp_path / 'amc.db'),
+        runtime_root=str(tmp_path / 'runtime'),
+        backend='codex',
+    )
+    results = iter([
+        ReviewResult(
+            verdict=ReviewVerdict.CONCERNS,
+            summary='Found eval and duplicate-title SQLi at two lines.',
+            findings=[
+                ReviewFinding(severity='high', path='app.py', line=2, summary='Unsafe eval'),
+                ReviewFinding(severity='critical', path='db.py', line=10, summary='SQL injection in query'),
+                ReviewFinding(severity='critical', path='db.py', line=90, summary='SQL injection in query'),
+            ],
+            finding_count=3,
+            severity_counts={'high': 1, 'critical': 2},
+        ),
+        ReviewResult(
+            verdict=ReviewVerdict.CLEAR,
+            summary='Nothing else noted.',
+            findings=[],
+            finding_count=0,
+        ),
+    ])
+    monkeypatch.setattr(engine, 'start_review', lambda _tid: None)
+    monkeypatch.setattr(engine, 'wait_for_completion', lambda tid, **_kw: engine._db.get_task(tid))
+    monkeypatch.setattr(engine, 'get_result', lambda _tid: next(results))
+
+    report = engine.review(str(git_repo), base='main', max_rounds=2, incremental=False)
+    assert report.rounds_executed == 2
+    assert report.raw_verdict == ReviewVerdict.CLEAR
+    assert report.verdict == ReviewVerdict.CONCERNS
+    assert report.passed is False
+    assert len(report.unverified_findings) == 3
+    assert sorted((f.path, f.line) for f in report.unverified_findings) == [
+        ('app.py', 2), ('db.py', 10), ('db.py', 90),
+    ]
+
+
+def test_cli_jury_rejects_verify_with_and_checks_jurors_not_default_backend(
+    git_repo, tmp_path, isolated_config, monkeypatch, capsys
+):
+    """Codex P2 repros: reject --jury --verify-with; allow --jury when default backend is absent."""
+    import argparse
+    from app import cli
+
+    (git_repo / 'dirty.py').write_text('x = 1\n', encoding='utf-8')
+
+    # 1. Conflicting flags --jury + --verify-with
+    args_conflict = argparse.Namespace(
+        pr_url=None, repo=str(git_repo), base='main', backend='codex', model=None, reasoning=None,
+        focus='', rounds=1, timeout=60, full=False, format='json', exit_code=False,
+        verify_with='auto', jury=True, jury_backends='codex,claude-code', no_falsify_disagreements=False,
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        cli.cmd_review(args_conflict)
+    assert exc_info.value.code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload['error']['code'] == 'conflicting_flags'
+
+    # 2. Default backend (`opencode`) NOT installed, but --jury-backends codex,claude-code ARE installed
+    import shutil as _shutil
+
+    monkeypatch.setenv('AMC_DATA_DIR', str(tmp_path / 'amc-data'))
+    monkeypatch.setattr(
+        _shutil,
+        'which',
+        lambda cmd: f'/fake/bin/{cmd}' if cmd in {'codex', 'claude'} else None,
+    )
+    fake_called = {'jurors': None}
+
+    class _FakeJuryService:
+        def __init__(self, **_kw):
+            pass
+
+        def run_jury_sync(self, _tid, *, backends=None, **_kw):
+            fake_called['jurors'] = backends
+            return {'ok': True, 'verdict': 'clear', 'passed': True, 'jurors': backends or ['codex', 'claude-code']}
+
+    monkeypatch.setattr('app.services.blind_jury_service.BlindJuryService', _FakeJuryService)
+    args_jury = argparse.Namespace(
+        pr_url=None, repo=str(git_repo), base='main', backend='opencode', model=None, reasoning=None,
+        focus='', rounds=1, timeout=60, full=False, format='json', exit_code=False,
+        verify_with=None, jury=True, jury_backends='codex,claude-code', no_falsify_disagreements=False,
+    )
+    with pytest.raises(SystemExit) as exc_info2:
+        cli.cmd_review(args_jury)
+    assert exc_info2.value.code == 0
+    assert fake_called['jurors'] == ['codex', 'claude-code']
+    out_json = json.loads(capsys.readouterr().out)
+    assert out_json['ok'] is True
+
+
+def test_cli_report_to_json_includes_likely_fixed_findings():
+    from app.cli import _report_to_json
+    from app.sdk import ReviewReport
+
+    lf = StoredFinding(severity='critical', path='notes.py', line=24, summary='SQL injection')
+    report = ReviewReport(
+        task_id='t1',
+        verdict=ReviewVerdict.CLEAR,
+        passed=True,
+        is_incremental=True,
+        previous_sha='deadbeef',
+        likely_fixed_findings=[lf],
+    )
+    data = _report_to_json(report)
+    assert data['incremental']['likely_fixed_findings'] == [
+        {'severity': 'critical', 'path': 'notes.py', 'line': 24, 'summary': 'SQL injection'}
+    ]
+
+    # Non-incremental multi-round review retaining unverified findings also exposes them in JSON
+    retained = ReviewReport(
+        task_id='t2',
+        verdict=ReviewVerdict.CONCERNS,
+        passed=False,
+        is_incremental=False,
+        unverified_findings=[lf],
+    )
+    retained_json = _report_to_json(retained)
+    assert retained_json['unverified_findings'] == [
+        {'severity': 'critical', 'path': 'notes.py', 'line': 24, 'summary': 'SQL injection'}
+    ]
