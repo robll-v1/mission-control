@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import ctypes
 import json
+import os
 import sqlite3
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -31,6 +34,64 @@ _STATUS_RANK = {
     FindingStatus.RESOLVED: 4,
     FindingStatus.DISMISSED: 5,
 }
+
+
+_WIN32_KERNEL32 = None
+
+
+def _get_win32_kernel32():
+    """Return a private kernel32 WinDLL instance with explicit 64-bit-safe HANDLE signatures."""
+    global _WIN32_KERNEL32
+    if _WIN32_KERNEL32 is not None:
+        return _WIN32_KERNEL32
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    _WIN32_KERNEL32 = k32
+    return k32
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if an OS process with ``pid`` currently exists (POSIX + Windows)."""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if sys.platform == 'win32':
+        if not hasattr(ctypes, 'WinDLL'):
+            return True
+        from ctypes import wintypes
+
+        k32 = _get_win32_kernel32()
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return int(ctypes.get_last_error()) == ERROR_ACCESS_DENIED
+        try:
+            exit_code = wintypes.DWORD(0)
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                # Indeterminate query on an opened handle: treat conservatively as alive.
+                return True
+            return int(exit_code.value) == STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 class Database:
@@ -260,6 +321,18 @@ class Database:
             '''
             CREATE INDEX IF NOT EXISTS idx_finding_attestations_task_finding
               ON finding_attestations(task_id, finding_id, created_at)
+            '''
+        )
+        self.conn.execute(
+            '''
+            CREATE TABLE IF NOT EXISTS task_leases (
+              task_id TEXT PRIMARY KEY,
+              owner_id TEXT NOT NULL,
+              owner_pid INTEGER NOT NULL,
+              reason TEXT NOT NULL,
+              acquired_at REAL NOT NULL,
+              updated_at REAL NOT NULL
+            )
             '''
         )
         if current_version < SCHEMA_VERSION:
@@ -803,6 +876,7 @@ class Database:
                 self.conn.execute('DELETE FROM findings WHERE task_id = ?', (task_id,))
                 self.conn.execute('DELETE FROM finding_sync_state WHERE task_id = ?', (task_id,))
                 self.conn.execute('DELETE FROM task_event_seq WHERE task_id = ?', (task_id,))
+                self.conn.execute('DELETE FROM task_leases WHERE task_id = ?', (task_id,))
                 self.conn.execute('RELEASE SAVEPOINT amc_delete_task')
                 if not in_outer_tx:
                     self.conn.commit()
@@ -814,3 +888,160 @@ class Database:
                 except Exception:
                     pass
                 raise
+
+    # ── Cross-process task leases (shared across Web, MCP, and CLI) ──
+
+    def acquire_task_lease(
+        self,
+        task_id: str,
+        owner_id: str,
+        reason: str,
+        *,
+        owner_pid: int | None = None,
+        stale_after_sec: float | None = None,
+    ) -> bool:
+        """Atomically acquire a cross-process exclusive lease for ``task_id``.
+
+        Uses SQLite ``BEGIN IMMEDIATE`` to serialize writers across processes.
+        Automatically reclaims leases held by dead PIDs (and, when ``stale_after_sec``
+        is explicitly given, leases older than that TTL).
+        """
+        pid = int(owner_pid) if owner_pid is not None else os.getpid()
+        now = time.time()
+        with self._lock:
+            nested = self.conn.in_transaction
+            if nested:
+                self.conn.execute('SAVEPOINT amc_acquire_lease')
+            else:
+                self.conn.execute('BEGIN IMMEDIATE')
+            try:
+                row = self.conn.execute(
+                    'SELECT owner_id, owner_pid, reason, acquired_at, updated_at FROM task_leases WHERE task_id = ?',
+                    (task_id,),
+                ).fetchone()
+                if row is not None:
+                    existing_pid = int(row['owner_pid'])
+                    existing_updated = float(row['updated_at'])
+                    not_expired = (
+                        stale_after_sec is None or (now - existing_updated) <= stale_after_sec
+                    )
+                    is_live = _is_pid_alive(existing_pid) and not_expired
+                    if is_live:
+                        if nested:
+                            self.conn.execute('RELEASE SAVEPOINT amc_acquire_lease')
+                        else:
+                            self.conn.rollback()
+                        return False
+                self.conn.execute(
+                    '''
+                    INSERT OR REPLACE INTO task_leases
+                      (task_id, owner_id, owner_pid, reason, acquired_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ''',
+                    (task_id, owner_id, pid, reason, now, now),
+                )
+                if nested:
+                    self.conn.execute('RELEASE SAVEPOINT amc_acquire_lease')
+                else:
+                    self.conn.commit()
+                return True
+            except Exception:
+                try:
+                    if nested:
+                        self.conn.execute('ROLLBACK TO SAVEPOINT amc_acquire_lease')
+                        self.conn.execute('RELEASE SAVEPOINT amc_acquire_lease')
+                    else:
+                        self.conn.rollback()
+                except Exception:
+                    pass
+                raise
+
+    def renew_task_lease(self, task_id: str, owner_id: str) -> bool:
+        """Refresh ``updated_at`` for an active lease owned by ``owner_id``."""
+        with self._lock:
+            try:
+                nested = self.conn.in_transaction
+                if nested:
+                    self.conn.execute('SAVEPOINT amc_renew_lease')
+                else:
+                    self.conn.execute('BEGIN IMMEDIATE')
+                try:
+                    cur = self.conn.execute(
+                        'UPDATE task_leases SET updated_at = ? WHERE task_id = ? AND owner_id = ?',
+                        (time.time(), task_id, owner_id),
+                    )
+                    if nested:
+                        self.conn.execute('RELEASE SAVEPOINT amc_renew_lease')
+                    else:
+                        self.conn.commit()
+                    return cur.rowcount > 0
+                except Exception:
+                    try:
+                        if nested:
+                            self.conn.execute('ROLLBACK TO SAVEPOINT amc_renew_lease')
+                            self.conn.execute('RELEASE SAVEPOINT amc_renew_lease')
+                        else:
+                            self.conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+            except sqlite3.ProgrammingError:
+                return False
+
+    def release_task_lease(self, task_id: str, owner_id: str) -> bool:
+        """Release a cross-process task lease owned by ``owner_id``."""
+        with self._lock:
+            try:
+                nested = self.conn.in_transaction
+                if nested:
+                    self.conn.execute('SAVEPOINT amc_release_lease')
+                else:
+                    self.conn.execute('BEGIN IMMEDIATE')
+                try:
+                    cur = self.conn.execute(
+                        'DELETE FROM task_leases WHERE task_id = ? AND owner_id = ?',
+                        (task_id, owner_id),
+                    )
+                    if nested:
+                        self.conn.execute('RELEASE SAVEPOINT amc_release_lease')
+                    else:
+                        self.conn.commit()
+                    return cur.rowcount > 0
+                except Exception:
+                    try:
+                        if nested:
+                            self.conn.execute('ROLLBACK TO SAVEPOINT amc_release_lease')
+                            self.conn.execute('RELEASE SAVEPOINT amc_release_lease')
+                        else:
+                            self.conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+            except sqlite3.ProgrammingError:
+                return False
+
+    def get_task_lease(self, task_id: str, *, stale_after_sec: float | None = None) -> dict | None:
+        """Return the live cross-process lease for ``task_id``, or ``None`` if unheld/stale."""
+        with self._lock:
+            try:
+                row = self.conn.execute(
+                    'SELECT task_id, owner_id, owner_pid, reason, acquired_at, updated_at FROM task_leases WHERE task_id = ?',
+                    (task_id,),
+                ).fetchone()
+            except sqlite3.ProgrammingError:
+                return None
+        if row is None:
+            return None
+        pid = int(row['owner_pid'])
+        updated_at = float(row['updated_at'])
+        expired = stale_after_sec is not None and (time.time() - updated_at) > stale_after_sec
+        if not _is_pid_alive(pid) or expired:
+            return None
+        return {
+            'task_id': row['task_id'],
+            'owner_id': row['owner_id'],
+            'owner_pid': pid,
+            'reason': row['reason'],
+            'acquired_at': float(row['acquired_at']),
+            'updated_at': updated_at,
+        }

@@ -372,9 +372,11 @@ class VerificationService:
                     self.mission.set_stage(task.id, status=restored_status, stage=restored_stage)
             except Exception:
                 logger.exception('Failed to restore task %s stage after verification', task.id)
-            active.done.set()
-            if reserved and self.execution is not None:
-                self.execution.release_task(task.id, 'verification')
+            try:
+                if reserved and self.execution is not None:
+                    self.execution.release_task(task.id, 'verification')
+            finally:
+                active.done.set()
 
     def _execute_verification(
         self,
