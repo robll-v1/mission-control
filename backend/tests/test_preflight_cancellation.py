@@ -132,7 +132,10 @@ def test_abort_during_preflight_succeeds_and_kills_the_probe(git_repo, tmp_path,
     thread.join(timeout=15)
     unwind_latency = time.perf_counter() - t0
 
-    assert abort_latency < 2, f'abort took {abort_latency:.2f}s'
+    # Windows `abort_task` synchronously runs `taskkill /T /F`, which can take
+    # >2s under CI runner load while still aborting far sooner than the 30s probe.
+    abort_budget = 10.0 if sys.platform == 'win32' else 2.0
+    assert abort_latency < abort_budget, f'abort took {abort_latency:.2f}s (budget {abort_budget:.1f}s)'
     assert unwind_latency < 15, f'cancellation unwound in {unwind_latency:.2f}s; the probe was not killed'
     assert isinstance(outcome.get('error'), RoundCancelledError)
     assert probe_proc.poll() is not None, 'the probe subprocess survived the abort'

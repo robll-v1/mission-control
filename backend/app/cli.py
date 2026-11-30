@@ -1726,24 +1726,64 @@ def cmd_review(args: argparse.Namespace) -> None:
                     _print_json(_no_changes_payload(base, message))
                 sys.exit(0)
 
-    # ── Backend preflight ─────────────────────────────────────────────
-    required_cmd = backend_cmds[backend_name]
-    if not shutil.which(required_cmd):
-        detected = [name for name, cmd in backend_cmds.items() if shutil.which(cmd)]
-        hints = [
-            f'Install {_BACKEND_DESC.get(backend_name, backend_name)} so `{required_cmd}` is on PATH, '
-            'or choose another backend with --backend.',
-        ]
-        if detected:
-            hints.append(f'Detected backends: {", ".join(detected)}.')
-        else:
-            hints.append('No supported agent CLI is currently detected on PATH.')
+    is_jury = bool(getattr(args, 'jury', False))
+    if is_jury and (getattr(args, 'verify_with', None) or '').strip():
         _review_error(
-            f'Backend "{backend_name}" is not installed: `{required_cmd}` was not found on PATH.',
-            code='backend_unavailable',
+            'Cannot combine --jury and --verify-with: --jury already runs targeted Cold Falsification on 1/2 disagreements.',
+            code='conflicting_flags',
             output_format=output_format,
-            hints=hints,
+            hints=[
+                'Use --jury alone (or with --no-falsify-disagreements), or use --backend <cli> --verify-with auto.',
+            ],
         )
+
+    # ── Backend preflight ─────────────────────────────────────────────
+    if is_jury:
+        raw_jb_preflight = (getattr(args, 'jury_backends', None) or '').strip()
+        requested_jurors = [b.strip() for b in raw_jb_preflight.split(',') if b.strip()] if raw_jb_preflight else []
+        if requested_jurors:
+            missing_jurors = [
+                name for name in requested_jurors
+                if name not in backend_cmds or not shutil.which(backend_cmds[name])
+            ]
+            if missing_jurors:
+                detected = [name for name, cmd in backend_cmds.items() if shutil.which(cmd)]
+                _review_error(
+                    f'Requested blind-jury backend(s) unavailable: {", ".join(missing_jurors)}.',
+                    code='backend_unavailable',
+                    output_format=output_format,
+                    hints=[
+                        f'Detected backends: {", ".join(detected) or "none"}.',
+                        'Pass two installed CLIs to --jury-backends A,B.',
+                    ],
+                )
+        else:
+            detected = [name for name, cmd in backend_cmds.items() if shutil.which(cmd)]
+            if len(detected) < 2:
+                _review_error(
+                    f'Blind dual-review jury requires at least 2 distinct installed CLIs; found {len(detected)} ({", ".join(detected) or "none"}).',
+                    code='backend_unavailable',
+                    output_format=output_format,
+                    hints=['Install a second supported agent CLI, or run a standard single-agent review without --jury.'],
+                )
+    else:
+        required_cmd = backend_cmds[backend_name]
+        if not shutil.which(required_cmd):
+            detected = [name for name, cmd in backend_cmds.items() if shutil.which(cmd)]
+            hints = [
+                f'Install {_BACKEND_DESC.get(backend_name, backend_name)} so `{required_cmd}` is on PATH, '
+                'or choose another backend with --backend.',
+            ]
+            if detected:
+                hints.append(f'Detected backends: {", ".join(detected)}.')
+            else:
+                hints.append('No supported agent CLI is currently detected on PATH.')
+            _review_error(
+                f'Backend "{backend_name}" is not installed: `{required_cmd}` was not found on PATH.',
+                code='backend_unavailable',
+                output_format=output_format,
+                hints=hints,
+            )
 
     # ── Run review ────────────────────────────────────────────────────
     root = _root_dir()
@@ -1768,19 +1808,23 @@ def cmd_review(args: argparse.Namespace) -> None:
     if pr_url:
         _eprint(f'   PR: {pr_url}')
     else:
-        _eprint(f'   Mode: local diff (base: {base or "auto-detect"})')
+        base_label = base or 'auto-detect'
+        mode_label = 'blind dual-review jury' if is_jury else f'local diff (base: {base_label})'
+        _eprint(f'   Mode: {mode_label}')
     _eprint(f'   Repo: {repo_path}')
-    _eprint(f'   Backend: {backend_name}')
-    _eprint(f'   Max rounds: {max_rounds}')
+    if not is_jury:
+        _eprint(f'   Backend: {backend_name}')
+        _eprint(f'   Max rounds: {max_rounds}')
 
     try:
         engine = ReviewEngine(language='en', backend=backend_name, model=model, reasoning=reasoning)
-        if engine.model:
-            _eprint(f'   Model: {engine.model}')
-        if engine.reasoning:
-            _eprint(f'   Reasoning: {engine.reasoning}')
+        if not is_jury:
+            if engine.model:
+                _eprint(f'   Model: {engine.model}')
+            if engine.reasoning:
+                _eprint(f'   Reasoning: {engine.reasoning}')
 
-        if getattr(args, 'jury', False):
+        if is_jury:
             from app.adapters import AVAILABLE_BACKENDS, get_adapter
             from app.services.blind_jury_service import BlindJuryService
 
@@ -1961,7 +2005,20 @@ def _report_to_json(report, *, verification: dict | None = None) -> dict:
                 {'severity': f.severity, 'path': f.path, 'line': f.line, 'summary': f.summary}
                 for f in report.unverified_findings
             ],
+            'likely_fixed_findings': [
+                {'severity': f.severity, 'path': f.path, 'line': f.line, 'summary': f.summary}
+                for f in (getattr(report, 'likely_fixed_findings', None) or [])
+            ],
         }
+    elif getattr(report, 'unverified_findings', None) or getattr(report, 'likely_fixed_findings', None):
+        output['unverified_findings'] = [
+            {'severity': f.severity, 'path': f.path, 'line': f.line, 'summary': f.summary}
+            for f in (report.unverified_findings or [])
+        ]
+        output['likely_fixed_findings'] = [
+            {'severity': f.severity, 'path': f.path, 'line': f.line, 'summary': f.summary}
+            for f in (getattr(report, 'likely_fixed_findings', None) or [])
+        ]
 
     if getattr(report, 'raw_verdict', None) is not None:
         raw_v = report.raw_verdict
@@ -2008,13 +2065,17 @@ def _print_review_markdown(report, *, verification: dict | None = None) -> None:
         print(f'Summary: {report.summary}')
         print()
 
-    # Show findings with status if incremental
-    if report.findings or (report.is_incremental and report.finding_statuses):
-        if report.is_incremental and report.finding_statuses:
+    # Show findings with cross-round status whenever reconciled statuses exist
+    if report.findings or report.finding_statuses:
+        if report.finding_statuses:
             new_count = sum(1 for fs in report.finding_statuses if fs.status == 'new')
             persistent_count = sum(1 for fs in report.finding_statuses if fs.status == 'persistent')
             unverified_count = sum(1 for fs in report.finding_statuses if fs.status == 'unverified')
-            print(f'Findings ({report.finding_count}): {new_count} new, {persistent_count} persistent, {unverified_count} unverified')
+            likely_fixed_count = sum(1 for fs in report.finding_statuses if fs.status == 'likely_fixed')
+            parts = [f'{new_count} new', f'{persistent_count} persistent', f'{unverified_count} unverified']
+            if likely_fixed_count:
+                parts.append(f'{likely_fixed_count} likely_fixed')
+            print(f'Findings ({report.finding_count}): {", ".join(parts)}')
             for fs in report.finding_statuses:
                 f = fs.finding
                 loc = ''

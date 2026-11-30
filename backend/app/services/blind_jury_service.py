@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import re
 import shutil
 import subprocess
 import threading
@@ -101,10 +102,40 @@ class _ActiveJury:
     error: str | None = None
 
 
+_CONTENT_STOPWORDS = frozenset({
+    'the', 'and', 'for', 'with', 'not', 'are', 'this', 'that', 'from', 'into',
+    'can', 'via', 'use', 'using', 'may', 'when', 'where', 'without', 'should',
+    'could', 'would', 'missing', 'potential', 'possible', 'issue', 'bug', 'error',
+    'problem', 'warning', 'check', 'code', 'line', 'file', 'function', 'method',
+})
+
+_GENERIC_CATEGORIES = frozenset({
+    '', 'general', 'other', 'bug', 'issue', 'security', 'style', 'quality',
+    'correctness', 'performance', 'maintainability', 'reliability', 'logic',
+})
+
+
+def _content_tokens(text: str) -> set[str]:
+    tokens = re.findall(r'[a-z0-9_]+', normalize_title(text))
+    return {tok for tok in tokens if len(tok) >= 3 and tok not in _CONTENT_STOPWORDS}
+
+
 def _findings_match(a: ReviewFinding, b: ReviewFinding) -> bool:
-    """Determine whether two jurors independently reported the same underlying issue."""
+    """Determine whether two jurors independently reported the same underlying issue.
+
+    Both jurors inspect the exact same frozen snapshot commit, so distinct line
+    locations (> 10 lines apart when both cite line numbers) are never merged,
+    and nearby lines require semantic/token alignment rather than severity alone.
+    """
     path_a = normalize_finding_path(a.path)
     path_b = normalize_finding_path(b.path)
+    both_have_lines = (
+        a.line is not None and b.line is not None and int(a.line) > 0 and int(b.line) > 0
+    )
+    if path_a and path_b and path_a == path_b and both_have_lines:
+        if abs(int(a.line) - int(b.line)) > 10:
+            return False
+
     fp_a = compute_fingerprint(path_a, a.category, a.summary)
     fp_b = compute_fingerprint(path_b, b.category, b.summary)
     if fp_a == fp_b:
@@ -113,22 +144,34 @@ def _findings_match(a: ReviewFinding, b: ReviewFinding) -> bool:
     title_a = normalize_title(a.summary)
     title_b = normalize_title(b.summary)
     sim = SequenceMatcher(None, title_a, title_b).ratio() if (title_a and title_b) else 0.0
+    toks_a = _content_tokens(a.summary)
+    toks_b = _content_tokens(b.summary)
+    shared = toks_a & toks_b
+    min_toks = min(len(toks_a), len(toks_b))
+    overlap_coeff = (len(shared) / min_toks) if min_toks > 0 else 0.0
 
     if path_a and path_b and path_a == path_b:
         line_close = (
-            a.line is not None
-            and b.line is not None
-            and abs(int(a.line) - int(b.line)) <= 5
+            both_have_lines
+            and abs(int(a.line) - int(b.line)) <= 10
         )
         cat_a = normalize_category(a.category)
         cat_b = normalize_category(b.category)
-        if line_close and (sim >= 0.35 or (cat_a and cat_a == cat_b) or a.severity.lower() == b.severity.lower()):
-            return True
-        if sim >= 0.65:
+        specific_same_cat = bool(cat_a and cat_a == cat_b and cat_a not in _GENERIC_CATEGORIES)
+        if line_close:
+            if sim >= 0.45:
+                return True
+            if len(shared) >= 2 or (len(shared) >= 1 and overlap_coeff >= 0.45):
+                return True
+            if specific_same_cat and (len(shared) >= 1 or sim >= 0.30):
+                return True
+            return False
+        # Only allow file-level match without close lines when at least one juror omitted line numbers.
+        if not both_have_lines and (sim >= 0.65 or (len(shared) >= 2 and overlap_coeff >= 0.60)):
             return True
         return False
 
-    return not path_a and not path_b and sim >= 0.75
+    return not path_a and not path_b and (sim >= 0.75 or (len(shared) >= 2 and overlap_coeff >= 0.75))
 
 
 def _higher_severity(sev_a: str, sev_b: str) -> str:
@@ -347,7 +390,15 @@ class BlindJuryService:
         with self._lock:
             active = self._active.get(task_id)
         if active is not None:
-            active.done.wait(timeout=max(10.0, float(timeout_sec) * 2 + 20.0))
+            # Budget covers initial review (1x parallel or 2x sequential) + up to 2
+            # targeted falsification passes on 1/2 disagreements + cleanup buffer.
+            phase_multiplier = (3 if parallel else 4) if falsify_disagreements else (1 if parallel else 2)
+            wait_budget = max(15.0, float(timeout_sec) * phase_multiplier + 30.0)
+            active.done.wait(timeout=wait_budget)
+            if not active.done.is_set():
+                self.abort_jury(task_id)
+                active.done.wait(timeout=5.0)
+                return {**started, 'ok': False, 'error': f'blind jury timed out after {int(wait_budget)}s'}
             if active.result is not None:
                 return active.result
             if active.error:
@@ -422,7 +473,7 @@ class BlindJuryService:
             if reserved and self.execution is not None:
                 self.execution.release_task(task.id, 'blind_jury')
 
-    def _create_ephemeral_worktree(self, task: Task, revision: str, suffix: str) -> tuple[str, bool]:
+    def _create_ephemeral_worktree(self, task: Task, revision: str, suffix: str) -> tuple[str, bool, str]:
         """Create an isolated detached worktree at ``revision`` for one juror."""
         wt_root = self.worktrees._worktrees_root_for_repo(task.repo_path)
         wt_root.mkdir(parents=True, exist_ok=True)
@@ -435,8 +486,9 @@ class BlindJuryService:
             timeout=30,
         )
         if res.returncode == 0 and path.is_dir():
-            return str(path), True
-        return '', False
+            return str(path), True, ''
+        err_msg = (res.stderr or res.stdout or f'git worktree add exited {res.returncode}').strip()
+        return '', False, err_msg
 
     def _remove_ephemeral_worktree(self, repo_path: str, wt_path: str) -> None:
         if not wt_path:
@@ -604,12 +656,14 @@ class BlindJuryService:
             f'jury/juror-{juror_backend}-{active.id}.md',
             raw_text,
         )
-        if returncode not in (0, None) and not raw_text:
+        if returncode not in (0, None):
+            detail_tail = err_tail or raw_text[-300:].strip()
             return _JurorOutcome(
                 backend=juror_backend,
                 model=eff_model,
                 reasoning=eff_reasoning,
-                error=f'juror {juror_backend} exited with code {returncode}' + (f': {err_tail}' if err_tail else ''),
+                raw_text=raw_text,
+                error=f'juror {juror_backend} exited with code {returncode}' + (f': {detail_tail}' if detail_tail else ''),
                 duration_sec=time.time() - started,
             )
         parsed = ReviewResultService.parse_raw_text(raw_text, language=language)
@@ -774,12 +828,25 @@ class BlindJuryService:
         compiled = self.contexts.compile_task(task, worktree_path=primary_wt)
         prompt_text = self.contexts.build_prompt(task, compiled, language=language)
 
-        wt_a, created_a = self._create_ephemeral_worktree(task, revision, f'jury-a-{active.id[:6]}')
-        wt_b, created_b = self._create_ephemeral_worktree(task, revision, f'jury-b-{active.id[:6]}')
-        cwd_a = wt_a if created_a else primary_wt
-        cwd_b = wt_b if created_b else primary_wt
-
+        ephemeral_worktrees: list[str] = []
         try:
+            wt_a, created_a, err_wt_a = self._create_ephemeral_worktree(task, revision, f'jury-a-{active.id[:6]}')
+            if created_a:
+                ephemeral_worktrees.append(wt_a)
+            else:
+                raise RuntimeError(
+                    f'Failed to create isolated worktree for juror {juror_a}: {err_wt_a}'
+                )
+            wt_b, created_b, err_wt_b = self._create_ephemeral_worktree(task, revision, f'jury-b-{active.id[:6]}')
+            if created_b:
+                ephemeral_worktrees.append(wt_b)
+            else:
+                raise RuntimeError(
+                    f'Failed to create isolated worktree for juror {juror_b}: {err_wt_b}'
+                )
+            cwd_a = wt_a
+            cwd_b = wt_b
+
             if parallel:
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     fut_a = pool.submit(
@@ -938,12 +1005,43 @@ class BlindJuryService:
 
             final_findings = self.db.list_findings(task.id)
             att_summary = summarize_attestations(final_findings)
-            verdict = ReviewVerdict.CONCERNS if merged else ReviewVerdict.CLEAR
+            # Honesty invariant: only return CLEAR/passed=True when BOTH jurors
+            # completed without error and produced a valid CLEAR verdict.
+            juror_a_valid_clear = (
+                outcome_a.error is None
+                and outcome_a.result is not None
+                and outcome_a.result.verdict == ReviewVerdict.CLEAR
+            )
+            juror_b_valid_clear = (
+                outcome_b.error is None
+                and outcome_b.result is not None
+                and outcome_b.result.verdict == ReviewVerdict.CLEAR
+            )
+            incomplete_notes: list[str] = []
+            for j_name, j_out in ((juror_a, outcome_a), (juror_b, outcome_b)):
+                if j_out.error:
+                    incomplete_notes.append(f'{j_name} failed ({j_out.error})')
+                elif j_out.result is None or j_out.result.verdict in (
+                    ReviewVerdict.FAILED,
+                    ReviewVerdict.INCONCLUSIVE,
+                ):
+                    raw_v = j_out.result.verdict.value if j_out.result is not None else 'no_result'
+                    incomplete_notes.append(f'{j_name} returned {raw_v}')
+
+            if merged:
+                verdict = ReviewVerdict.CONCERNS
+            elif juror_a_valid_clear and juror_b_valid_clear:
+                verdict = ReviewVerdict.CLEAR
+            else:
+                verdict = ReviewVerdict.INCONCLUSIVE
+
             summary_text = (
                 f'Blind jury ({juror_a} + {juror_b}): {len(merged)} finding(s) '
                 f'({len(consensus_ids)} consensus 2/2, {len(unique_a_findings)} unique to {juror_a}, '
                 f'{len(unique_b_findings)} unique to {juror_b}).'
             )
+            if incomplete_notes:
+                summary_text = f'{summary_text} Incomplete review: {"; ".join(incomplete_notes)}.'
 
             # Update latest_review_result on task so Web / API / MCP see unified verdict
             with self.db.locked():
@@ -1005,10 +1103,8 @@ class BlindJuryService:
                 'findings': [f.model_dump() for f in final_findings],
             }
         finally:
-            if created_a:
-                self._remove_ephemeral_worktree(task.repo_path, wt_a)
-            if created_b:
-                self._remove_ephemeral_worktree(task.repo_path, wt_b)
+            for wt_path in ephemeral_worktrees:
+                self._remove_ephemeral_worktree(task.repo_path, wt_path)
 
     def _record_aborted(self, active: _ActiveJury, task_id: str) -> dict[str, Any]:
         self.mission.append_event(
