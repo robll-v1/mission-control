@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from app.adapters.base import RunnerAdapter, resolve_executable
 from app.core.config import UNSET, SettingsResolver, _UnsetType, load_repo_config, resolve_backend_config
@@ -126,17 +127,40 @@ class ExecutionService:
         self._lock = threading.Lock()
         self._active: dict[str, ActiveProcess] = {}
         self._busy_ops: dict[str, str] = {}
+        self._lease_owner_id = f'exec-{os.getpid()}-{uuid4().hex[:12]}'
 
     def try_reserve_task(self, task_id: str, reason: str) -> bool:
-        """Atomically reserve an exclusive per-task slot shared by start, validation, and delete."""
+        """Atomically reserve an exclusive per-task slot shared across threads and OS processes."""
         with self._lock:
             if task_id in self._active or task_id in self._busy_ops:
                 return False
             self._busy_ops[task_id] = reason
-            return True
+        try:
+            acquired = self.db.acquire_task_lease(task_id, self._lease_owner_id, reason)
+        except Exception:
+            with self._lock:
+                if self._busy_ops.get(task_id) == reason:
+                    self._busy_ops.pop(task_id, None)
+            raise
+        if not acquired:
+            with self._lock:
+                if self._busy_ops.get(task_id) == reason:
+                    self._busy_ops.pop(task_id, None)
+            return False
+        return True
 
     def release_task(self, task_id: str, reason: str | None = None) -> None:
-        """Release a reservation acquired via :meth:`try_reserve_task`."""
+        """Release a reservation acquired via :meth:`try_reserve_task`.
+
+        Releases the cross-process SQLite lease BEFORE clearing local state so
+        a transient DB error preserves retryability instead of stranding the lease.
+        """
+        with self._lock:
+            current = self._busy_ops.get(task_id)
+            should_release = current is not None and (reason is None or current == reason)
+        if not should_release:
+            return
+        self.db.release_task_lease(task_id, self._lease_owner_id)
         with self._lock:
             current = self._busy_ops.get(task_id)
             if current is not None and (reason is None or current == reason):
@@ -144,7 +168,9 @@ class ExecutionService:
 
     def is_active(self, task_id: str) -> bool:
         with self._lock:
-            return task_id in self._active or task_id in self._busy_ops
+            if task_id in self._active or task_id in self._busy_ops:
+                return True
+        return self.db.get_task_lease(task_id) is not None
 
     def start_task(
         self,
@@ -198,13 +224,41 @@ class ExecutionService:
             # same worktree.
             placeholder = ActiveProcess(task_id=task_id, run_id=None, process=None, worker=None)
             self._active[task_id] = placeholder
-        # Re-check task existence AFTER acquiring the exclusive slot so a
-        # concurrent delete that won the race is never revived by this start.
-        latest_task = self.db.get_task(task_id)
-        if latest_task is None:
+        try:
+            lease_acquired = self.db.acquire_task_lease(task_id, self._lease_owner_id, 'review')
+        except Exception:
             with self._lock:
                 if self._active.get(task_id) is placeholder:
                     self._active.pop(task_id, None)
+            raise
+        if not lease_acquired:
+            with self._lock:
+                if self._active.get(task_id) is placeholder:
+                    self._active.pop(task_id, None)
+            raise RuntimeError(
+                'a review round or exclusive operation is already in progress for this task (held by another process)'
+            )
+        # Re-check task existence AFTER acquiring the exclusive slot so a
+        # concurrent delete that won the race is never revived by this start.
+        try:
+            latest_task = self.db.get_task(task_id)
+        except BaseException:
+            popped = False
+            with self._lock:
+                if self._active.get(task_id) is placeholder:
+                    self._active.pop(task_id, None)
+                    popped = True
+            if popped:
+                self.db.release_task_lease(task_id, self._lease_owner_id)
+            raise
+        if latest_task is None:
+            popped = False
+            with self._lock:
+                if self._active.get(task_id) is placeholder:
+                    self._active.pop(task_id, None)
+                    popped = True
+            if popped:
+                self.db.release_task_lease(task_id, self._lease_owner_id)
             raise KeyError(f'task not found: {task_id}')
         task = latest_task
         try:
@@ -218,12 +272,16 @@ class ExecutionService:
             except Exception:
                 logger.exception('failed to settle task %s after an unsuccessful launch', task_id)
             finally:
+                popped = False
                 with self._lock:
                     # Pop only our own reservation: if the entry was replaced
                     # (a started round re-registers with its real process), it
                     # belongs to that round and must survive this unwind.
                     if self._active.get(task_id) is placeholder:
                         self._active.pop(task_id, None)
+                        popped = True
+                if popped:
+                    self.db.release_task_lease(task_id, self._lease_owner_id)
             raise
 
     def _build_adapter(self, settings: RunSettings) -> RunnerAdapter | None:
@@ -817,6 +875,7 @@ class ExecutionService:
             finally:
                 with self._lock:
                     self._active.pop(task.id, None)
+                self.db.release_task_lease(task.id, self._lease_owner_id)
 
     @staticmethod
     def _terminate_process(proc: subprocess.Popen[str]) -> None:

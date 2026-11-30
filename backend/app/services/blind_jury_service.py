@@ -469,9 +469,11 @@ class BlindJuryService:
                     self.mission.set_stage(task.id, status=restored_status, stage=restored_stage)
             except Exception:
                 logger.exception('Failed to restore task %s stage after blind jury', task.id)
-            active.done.set()
-            if reserved and self.execution is not None:
-                self.execution.release_task(task.id, 'blind_jury')
+            try:
+                if reserved and self.execution is not None:
+                    self.execution.release_task(task.id, 'blind_jury')
+            finally:
+                active.done.set()
 
     def _create_ephemeral_worktree(self, task: Task, revision: str, suffix: str) -> tuple[str, bool, str]:
         """Create an isolated detached worktree at ``revision`` for one juror."""
