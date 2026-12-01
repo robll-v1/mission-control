@@ -16,6 +16,7 @@ from app.api.routes_artifacts import router as artifact_router
 from app.api.routes_control import router as control_router
 from app.api.routes_config import router as config_router
 from app.api.routes_stream import router as stream_router
+from app.api.routes_stats import router as stats_router
 from app.api.routes_tasks import router as task_router
 from app.api.security import LocalSecurityMiddleware
 from app.core.config import load_repo_config, resolve_backend_config
@@ -260,6 +261,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title='PR Review Control', lifespan=lifespan)
 app.add_middleware(LocalSecurityMiddleware)
 app.include_router(task_router)
+app.include_router(stats_router)
 app.include_router(config_router)
 app.include_router(stream_router)
 app.include_router(control_router)

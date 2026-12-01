@@ -4,7 +4,7 @@ import stat
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
 from app.core.context_compiler import ContextCompiler
@@ -28,6 +28,7 @@ from app.services.editor_service import (
 from app.services.local_review_service import build_local_review_source
 from app.services.review_result_service import ReviewResultService
 from app.services.sarif_exporter import task_to_sarif
+from app.services.markdown_exporter import task_to_markdown
 
 
 class UpdateFindingStatusRequest(BaseModel):
@@ -108,6 +109,30 @@ def export_task_sarif(
     return JSONResponse(
         content=task_to_sarif(task, findings),
         media_type='application/sarif+json',
+        headers=headers,
+    )
+
+
+@router.get('/{task_id}/export/markdown')
+def export_task_markdown(
+    task_id: str,
+    download: bool = Query(default=False),
+    mission: MissionEngine = Depends(get_engine),
+):
+    task = mission.db.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail='task not found')
+    task = ReviewResultService.backfill_task(db=mission.db, task=task)
+    findings = mission.db.list_findings(task_id)
+    attestations = mission.db.list_attestations(task_id)
+    runs = mission.db.list_runs(task_id)
+    headers = None
+    if download:
+        safe_id = ''.join(ch for ch in task_id if ch.isascii() and (ch.isalnum() or ch in '_-')) or 'task'
+        headers = {'Content-Disposition': f'attachment; filename="amc-review-{safe_id}.md"'}
+    return Response(
+        content=task_to_markdown(task, findings=findings, attestations=attestations, runs=runs),
+        media_type='text/markdown; charset=utf-8',
         headers=headers,
     )
 

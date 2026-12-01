@@ -1,0 +1,104 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from typing import Any
+
+
+def _get(obj: Any, name: str, default: Any = None) -> Any:
+    return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
+
+
+def _clean(value: Any) -> str:
+    text = str(value if value is not None else '')
+    return text.replace('\r\n', '\n').replace('\r', '\n').replace('\n', '<br>').replace('|', '\\|').strip()
+
+
+def _enum(value: Any) -> str:
+    return str(getattr(value, 'value', value if value is not None else ''))
+
+
+def task_to_markdown(task, *, findings, attestations=None, runs=None) -> str:
+    attestations = list(attestations or [])
+    runs = list(runs or [])
+    by_finding: dict[str, list[Any]] = defaultdict(list)
+    for attestation in attestations:
+        by_finding[str(_get(attestation, 'finding_id', ''))].append(attestation)
+    for finding in findings:
+        for attestation in (_get(finding, 'attestations', []) or []):
+            if attestation not in by_finding[str(_get(finding, 'id', ''))]:
+                by_finding[str(_get(finding, 'id', ''))].append(attestation)
+
+    result = _get(task, 'latest_review_result')
+    verdict = _enum(_get(result, 'verdict', 'inconclusive')).upper()
+    backend = _get(task, 'backend', '')
+    model = _get(task, 'model')
+    if runs:
+        # Database.list_runs already provides stable round order, retaining
+        # insertion order for repeated round indices. Its final item is latest.
+        latest = runs[-1]
+        backend = _get(latest, 'backend', backend)
+        model = _get(latest, 'model', model)
+    source_url = _get(task, 'source_url')
+    repo = _get(task, 'repo_path', '')
+    source = source_url or repo
+    open_statuses = {'new', 'persistent', 'unverified', 'likely_fixed'}
+    closed_statuses = {'resolved', 'dismissed'}
+    open_count = sum(_enum(_get(f, 'status')).lower() in open_statuses for f in findings)
+    closed_count = sum(_enum(_get(f, 'status')).lower() in closed_statuses for f in findings)
+    lines = [f'## Mission Control Review — {verdict}', '',
+             f"Task ID: {_clean(_get(task, 'id', ''))} | Source/Repo: {_clean(source)} | "
+             f"Backend/Model: {_clean(backend)}{('/' + _clean(model)) if model else ''} | "
+             f"Rounds: {len(runs)} | Findings: {len(findings)} (Open: {open_count}, Closed: {closed_count})"]
+
+    uncovered = _get(task, 'uncovered_submodules', []) or []
+    if uncovered:
+        lines.extend(['', '> Warning: Some submodules were not covered by this review: ' +
+                      ', '.join(_clean(item) for item in uncovered)])
+
+    severity_rank = {'critical': 0, 'high': 1, 'medium': 2, 'low': 3, 'info': 4}
+    sorted_findings = sorted(
+        findings,
+        key=lambda item: (
+            _enum(_get(item, 'status')).lower() in closed_statuses,
+            severity_rank.get(_enum(_get(item, 'severity')).lower(), 99),
+            _clean(_get(item, 'path', '')),
+        ),
+    )
+    lines.extend(['', '### Findings', '', '| Severity | Location | Status | Verification | Summary |',
+                  '| --- | --- | --- | --- | --- |'])
+    for finding in sorted_findings:
+        location = _get(finding, 'path') or ''
+        if _get(finding, 'line') is not None:
+            location = f'{location}:{_get(finding, "line")}'
+        evidence = by_finding.get(str(_get(finding, 'id', '')), [])
+        jury_backends = {
+            _get(att, 'backend') for att in evidence
+            if _get(att, 'kind') == 'independent_review' and _get(att, 'backend')
+        }
+        stances = sorted({_enum(_get(att, 'stance')).lower() for att in evidence
+                          if _get(att, 'kind') != 'independent_review' and _get(att, 'stance')})
+        verification = f'{len(jury_backends)}/2' if jury_backends else ''
+        if stances:
+            verification = '; '.join(filter(None, [verification, ', '.join(stances)]))
+        lines.append('| ' + ' | '.join((
+            _clean(_get(finding, 'severity', '')),
+            _clean(location),
+            _clean(_enum(_get(finding, 'status', ''))),
+            _clean(verification),
+            _clean(_get(finding, 'title', _get(finding, 'summary', ''))),
+        )) + ' |')
+
+    open_findings = [f for f in sorted_findings if _enum(_get(f, 'status')).lower() in open_statuses]
+    if open_findings:
+        lines.extend(['', '### Open Finding Details'])
+        for finding in open_findings:
+            location = _get(finding, 'path') or 'Location not specified'
+            if _get(finding, 'line') is not None:
+                location = f'{location}:{_get(finding, "line")}'
+            detail = _get(finding, 'detail', '')
+            lines.extend(['', f"- **{_clean(_get(finding, 'title', 'Finding'))}** ({_clean(location)}): "
+                          f"{_clean(detail or _get(finding, 'title', ''))}"])
+
+    summary = _get(result, 'summary', '') if result is not None else ''
+    lines.extend(['', '### Summary', '', str(summary or 'No summary is available.')])
+    return '\n'.join(lines).rstrip() + '\n'
