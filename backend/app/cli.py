@@ -187,6 +187,11 @@ def _review_error(
             'can_continue': False,
             'error': {'code': code, 'message': summary, 'recoverable': recoverable},
         })
+    elif output_format == 'sarif':
+        from app.services.sarif_exporter import error_to_sarif
+
+        summary = ' '.join([message, *hints])
+        _print_json(error_to_sarif(message=summary, code=code, recoverable=recoverable))
     sys.exit(2)
 
 
@@ -1745,6 +1750,16 @@ def cmd_review(args: argparse.Namespace) -> None:
                     _eprint('    Nothing to review; make a commit, stage changes, or add an untracked file, then re-run.')
                 if output_format == 'json':
                     _print_json(_no_changes_payload(base, message, uncovered_submodules=dirty_subs))
+                elif output_format == 'sarif':
+                    from app.services.sarif_exporter import no_changes_to_sarif
+
+                    _print_json(
+                        no_changes_to_sarif(
+                            base=base,
+                            message=message,
+                            uncovered_submodules=dirty_subs,
+                        )
+                    )
                 sys.exit(0)
 
     is_jury = bool(getattr(args, 'jury', False))
@@ -1881,6 +1896,10 @@ def cmd_review(args: argparse.Namespace) -> None:
             )
             if output_format == 'json':
                 _print_json(jury_res)
+            elif output_format == 'sarif':
+                from app.services.sarif_exporter import jury_result_to_sarif
+
+                _print_json(jury_result_to_sarif(jury_res, repo_root=repo_path))
             else:
                 marker = _SYM_OK if jury_res.get('passed') else _SYM_FAIL
                 print(f'{marker} Blind Jury Verdict: {jury_res.get("verdict", "failed")}')
@@ -1965,6 +1984,24 @@ def cmd_review(args: argparse.Namespace) -> None:
 
     if output_format == 'json':
         _print_json(_report_to_json(report, verification=verification_result))
+    elif output_format == 'sarif':
+        from app.services.sarif_exporter import report_to_sarif
+
+        tracked_for_sarif = None
+        if getattr(report, 'task_id', None) and hasattr(engine, 'get_tracked_findings'):
+            try:
+                tracked_for_sarif = engine.get_tracked_findings(report.task_id)
+            except Exception as exc:
+                _eprint(f'{_SYM_WARN} Could not load tracked findings for SARIF metadata: {exc}')
+                tracked_for_sarif = None
+        _print_json(
+            report_to_sarif(
+                report,
+                verification=verification_result,
+                tracked_findings=tracked_for_sarif,
+                repo_root=repo_path,
+            )
+        )
     else:
         _print_review_markdown(report, verification=verification_result)
 
@@ -2273,8 +2310,8 @@ def main() -> None:
     review_p.add_argument('--reasoning', default=None, help='Reasoning effort override (priority: --reasoning > $AMC_REASONING > .amc.yaml)')
     review_p.add_argument('--rounds', type=int, default=1,
                           help='Positive integer, max review rounds (default: 1)')
-    review_p.add_argument('--format', choices=['markdown', 'json'], default='markdown',
-                          help='Output format (json: stdout is JSON only; progress goes to stderr)')
+    review_p.add_argument('--format', choices=['markdown', 'json', 'sarif'], default='markdown',
+                          help='Output format (json/sarif: stdout is machine-readable JSON only; progress goes to stderr)')
     review_p.add_argument('--focus', '-f', default=None, help='Review focus (e.g. "security", "performance")')
     review_p.add_argument('--timeout', type=int, default=600,
                           help='Positive integer, per-round timeout in seconds (default: 600)')
