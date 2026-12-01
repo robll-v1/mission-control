@@ -249,3 +249,79 @@ def test_real_subprocess_holds_and_releases_sqlite_task_lease(tmp_path):
             proc.kill()
             proc.wait(timeout=5)
         db.close()
+
+
+def test_recovery_and_orphan_pruning_skip_tasks_held_by_live_cross_process_lease(
+    git_repo, tmp_path, isolated_config
+):
+    """Codex Audit 1 P1 repro: Web startup must not interrupt or prune an active MCP/CLI review."""
+    from app.core.models import Run, TaskStatus
+    from app.core.recovery import recover_stale_tasks
+
+    db_web, db_mcp, mission_web, mission_mcp, artifacts, worktrees, contexts, exec_web, exec_mcp, task = _make_pair(
+        git_repo, tmp_path
+    )
+    try:
+        # Simulate MCP actively running a review + blind jury worktree on `task`
+        assert exec_mcp.try_reserve_task(task.id, 'blind_jury') is True
+        mission_mcp.set_stage(task.id, status=TaskStatus.RUNNING, stage='review_in_progress')
+        active_run = Run(
+            task_id=task.id,
+            backend='codex',
+            round_index=1,
+            status='running',
+            started_at=time.time(),
+        )
+        db_mcp.save_run(active_run)
+
+        # Create a second truly stale (crashed, unleased) task to ensure recovery still works for crashes
+        stale_task = mission_web.create_task(
+            title='Crashed task',
+            repo_path=str(git_repo),
+            source_type='local_diff',
+            backend='codex',
+            pr_base_ref='main',
+        )
+        mission_web.set_stage(stale_task.id, status=TaskStatus.RUNNING, stage='review_in_progress')
+
+        # Web startup runs recover_stale_tasks -> MUST skip leased MCP task, MUST recover crashed task
+        recovered_count = recover_stale_tasks(db_web, mission_web)
+        assert recovered_count == 1
+        assert db_web.get_task(task.id).status == TaskStatus.RUNNING
+        assert db_web.list_runs(task.id)[0].status == 'running'
+        assert db_web.get_task(stale_task.id).status == TaskStatus.FAILED
+        assert db_web.get_task(stale_task.id).current_stage == 'interrupted'
+
+        # Orphan worktree pruning must preserve `<active_task_id>-jury-*` (and leased tasks)
+        # while pruning truly orphaned detached git worktrees.
+        wt_root = worktrees._worktrees_root_for_repo(str(git_repo))
+        wt_root.mkdir(parents=True, exist_ok=True)
+        active_jury_dir = wt_root / f'{task.id}-jury-a-123456'
+        orphan_jury_dir = wt_root / 'deadtask-jury-a-999999'
+        subprocess.run(
+            ['git', '-C', str(git_repo), 'worktree', 'add', '--detach', str(active_jury_dir), 'HEAD'],
+            check=True, capture_output=True, text=True,
+        )
+        subprocess.run(
+            ['git', '-C', str(git_repo), 'worktree', 'add', '--detach', str(orphan_jury_dir), 'HEAD'],
+            check=True, capture_output=True, text=True,
+        )
+
+        worktrees.prune_orphaned_worktrees(
+            str(git_repo),
+            known_task_ids={stale_task.id},  # Intentionally omit `task.id` to test lease protection
+            active_task_ids=set(),
+            acquire_lease=lambda tid: db_web.acquire_task_lease(tid, 'prune-test', 'startup_orphan_prune'),
+            release_lease=lambda tid: db_web.release_task_lease(tid, 'prune-test'),
+        )
+        assert active_jury_dir.exists(), 'active blind-jury ephemeral worktree was wrongly pruned'
+        assert not orphan_jury_dir.exists(), 'truly orphaned ephemeral worktree should be pruned'
+
+        exec_mcp.release_task(task.id, 'blind_jury')
+        subprocess.run(
+            ['git', '-C', str(git_repo), 'worktree', 'remove', '--force', str(active_jury_dir)],
+            capture_output=True, text=True,
+        )
+    finally:
+        db_web.close()
+        db_mcp.close()

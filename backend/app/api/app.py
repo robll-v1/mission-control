@@ -97,34 +97,61 @@ summaries = SummaryService(db, artifacts)
 
 
 def _prune_startup_worktrees() -> None:
+    from uuid import uuid4
+
     tasks = db.list_tasks()
     repo_task_ids: dict[str, set[str]] = {}
+    repo_active_task_ids: dict[str, set[str]] = {}
     active_like_statuses = {TaskStatus.INGESTING, TaskStatus.RUNNING, TaskStatus.VALIDATING}
+    prune_owner = f'startup-prune-{os.getpid()}-{uuid4().hex[:12]}'
     for task in tasks:
         cfg = load_repo_config(task.repo_path)
         worktree_cfg = cfg.get('worktree', {}) if isinstance(cfg, dict) else {}
         if not worktree_cfg.get('prune_on_start', True):
             continue
         repo_task_ids.setdefault(task.repo_path, set()).add(task.id)
-        if task.status in active_like_statuses:
+        if not db.acquire_task_lease(task.id, prune_owner, 'startup_prune'):
+            repo_active_task_ids.setdefault(task.repo_path, set()).add(task.id)
             continue
         try:
-            result = worktrees.cleanup_worktree(task)
-        except Exception:
-            continue
-        changed = False
-        if not result.get('exists_after') and task.worktree_path is not None:
-            task.worktree_path = None
-            changed = True
-        if result.get('branch_removed') and (task.branch_name or '') == f'review/{task.id}':
-            task.branch_name = None
-            changed = True
-        if changed:
-            db.save_task(task)
+            fresh = db.get_task(task.id)
+            if fresh is None:
+                continue
+            if fresh.status in active_like_statuses:
+                repo_active_task_ids.setdefault(fresh.repo_path, set()).add(fresh.id)
+                continue
+            try:
+                result = worktrees.cleanup_worktree(fresh)
+            except Exception:
+                continue
+            updates: dict[str, object] = {}
+            if not result.get('exists_after') and fresh.worktree_path is not None:
+                updates['worktree_path'] = None
+            if result.get('branch_removed') and (fresh.branch_name or '') == f'review/{fresh.id}':
+                updates['branch_name'] = None
+            if updates:
+                engine.update_task(fresh.id, **updates)
+        finally:
+            db.release_task_lease(task.id, prune_owner)
+
+    def _is_orphan_protected(base_task_id: str, dir_name: str) -> bool:
+        fresh = db.get_task(base_task_id)
+        if fresh is None:
+            return False
+        if dir_name == base_task_id:
+            return True
+        return fresh.status in active_like_statuses
 
     for repo_path, task_ids in repo_task_ids.items():
         try:
-            worktrees.prune_orphaned_worktrees(repo_path, known_task_ids=task_ids)
+            worktrees.prune_orphaned_worktrees(
+                repo_path,
+                known_task_ids=task_ids,
+                active_task_ids=repo_active_task_ids.get(repo_path, set()),
+                acquire_lease=lambda tid: db.acquire_task_lease(tid, prune_owner, 'startup_orphan_prune'),
+                release_lease=lambda tid: db.release_task_lease(tid, prune_owner),
+                is_protected=_is_orphan_protected,
+            )
         except Exception:
             continue
 

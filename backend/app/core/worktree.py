@@ -4,6 +4,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
+from typing import Callable
 
 from app.core.models import Task
 from app.core.proc import run_git
@@ -48,23 +49,49 @@ class WorktreeManager:
             task_id=task.id,
         )
 
-    def prune_orphaned_worktrees(self, repo_path: str, *, known_task_ids: set[str] | None = None) -> list[dict[str, object]]:
+    def prune_orphaned_worktrees(
+        self,
+        repo_path: str,
+        *,
+        known_task_ids: set[str] | None = None,
+        active_task_ids: set[str] | None = None,
+        acquire_lease: Callable[[str], bool] | None = None,
+        release_lease: Callable[[str], None] | None = None,
+        is_protected: Callable[[str, str], bool] | None = None,
+    ) -> list[dict[str, object]]:
         root = self._worktrees_root_for_repo(repo_path)
         if not root.exists():
             return []
         known = known_task_ids or set()
+        active = active_task_ids or set()
         results: list[dict[str, object]] = []
         for child in sorted(root.iterdir()):
             if not child.is_dir() or child.name in known:
                 continue
-            results.append(
-                self._cleanup_path(
-                    repo_path=repo_path,
-                    worktree_path=child,
-                    branch_name=f'review/{child.name}',
-                    task_id=child.name,
+            # Never prune ephemeral blind-jury worktrees (`<task_id>-jury-...`)
+            # belonging to an active/leased task (e.g. an MCP/CLI blind jury).
+            if any(child.name.startswith(f'{tid}-jury-') for tid in active):
+                continue
+            base_task_id = child.name.split('-jury-', 1)[0]
+            leased = False
+            if acquire_lease is not None:
+                if not acquire_lease(base_task_id):
+                    continue
+                leased = True
+            try:
+                if is_protected is not None and is_protected(base_task_id, child.name):
+                    continue
+                results.append(
+                    self._cleanup_path(
+                        repo_path=repo_path,
+                        worktree_path=child,
+                        branch_name=f'review/{child.name}',
+                        task_id=child.name,
+                    )
                 )
-            )
+            finally:
+                if leased and release_lease is not None:
+                    release_lease(base_task_id)
         return [item for item in results if item['removed'] or item['branch_removed'] or item['errors']]
 
     def _resolve_worktree_path(self, task: Task) -> Path:
