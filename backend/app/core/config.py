@@ -21,6 +21,7 @@ class ConfigError(RuntimeError):
 DEFAULT_CONFIG: dict[str, Any] = {
     'review': {
         'exclude_paths': [],
+        'presets': {},
     },
     'backend': {
         'default': 'opencode',
