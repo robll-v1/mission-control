@@ -769,7 +769,12 @@ class McpReviewService:
         result = task.latest_review_result
 
         error_detail: str | None = None
-        launch_failed = bool(launch is not None and launch.finished.is_set() and launch.error)
+        launch_failed = bool(
+            task.status != TaskStatus.ABORTED
+            and launch is not None
+            and launch.finished.is_set()
+            and launch.error
+        )
         if launch_failed and launch is not None:
             error_detail = launch.error
         elif task.status == TaskStatus.FAILED:
