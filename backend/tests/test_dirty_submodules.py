@@ -51,7 +51,10 @@ def _make_repo_with_submodule(tmp_path: Path) -> tuple[Path, Path]:
 
     _git(parent, '-c', 'protocol.file.allow=always', 'submodule', 'add', str(sub_origin), 'libs/submod')
     _git(parent, 'commit', '-m', 'add submodule')
-    return parent, parent / 'libs' / 'submod'
+    sub_dir = parent / 'libs' / 'submod'
+    _git(sub_dir, 'config', 'user.email', 'test@example.com')
+    _git(sub_dir, 'config', 'user.name', 'Test User')
+    return parent, sub_dir
 
 
 def test_detect_dirty_submodules_clean_vs_uncommitted_and_untracked(tmp_path):
