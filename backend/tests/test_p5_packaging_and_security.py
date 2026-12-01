@@ -254,7 +254,7 @@ def test_worktree_custom_short_root_and_cleanup_retry(git_repo, tmp_path, monkey
 
     sleeps: list[float] = []
     monkeypatch.setattr(mgr, '_run_git', flaky_run_git)
-    monkeypatch.setattr('app.core.worktree.time.sleep', lambda sec: sleeps.append(sec))
+    monkeypatch.setattr('app.core.worktree._sleep', lambda sec: sleeps.append(sec))
 
     result = mgr.cleanup_worktree(task)
     assert result['removed'] is True

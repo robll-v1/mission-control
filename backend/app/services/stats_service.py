@@ -72,11 +72,12 @@ def compute_review_stats(
             finding_severities[severity] += 1
             finding_statuses[status] += 1
             findings_closed += status in closed_statuses
-            reviewers = {
-                att.backend for att in finding.attestations
-                if att.kind == 'independent_review' and att.backend
-            }
-            jury_consensus += len(reviewers) >= 2
+            by_revision: dict[str, set[str]] = {}
+            for att in finding.attestations:
+                if att.kind == 'independent_review' and att.backend:
+                    rev_key = str(getattr(att, 'review_revision', None) or '')
+                    by_revision.setdefault(rev_key, set()).add(att.backend)
+            jury_consensus += any(len(reviewers) >= 2 for reviewers in by_revision.values())
 
     def sorted_counts(counts: Counter[str]) -> dict[str, int]:
         return dict(sorted(counts.items()))

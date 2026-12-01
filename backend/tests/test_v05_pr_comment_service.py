@@ -270,3 +270,58 @@ def test_cli_post_comment_dry_run_standard_and_jury(tmp_path, isolated_config, m
     assert 'Blind Dual-Review Jury' in jury_payload['pr_comment']['body']
     assert '2/2' in jury_payload['pr_comment']['body']
     assert 'Dry run: rendered sticky PR comment' in jury_err
+
+    # Markdown format with --dry-run prints the preview body cleanly
+    with pytest.raises(SystemExit) as exc_md:
+        cli.cmd_review(_make_cli_args(tmp_path, pr_url=pr_url, post_comment=True, dry_run=True, format='markdown'))
+    assert exc_md.value.code == 0
+    md_out, _ = capsys.readouterr()
+    assert '--- PR Comment Preview (dry-run) ---' in md_out
+    assert STICKY_MARKER in md_out
+
+
+def test_publish_ignores_other_authors_sticky_comment_and_renders_unverified_findings():
+    from app.services.review_history import StoredFinding
+
+    report = ReviewReport(
+        task_id='t-inc',
+        verdict=ReviewVerdict.CONCERNS,
+        passed=False,
+        findings=[],
+        finding_count=1,
+        unverified_findings=[
+            StoredFinding(
+                fingerprint='fp-ret-1',
+                severity='high',
+                path='auth.py',
+                line=15,
+                summary='Missing CSRF check',
+            )
+        ],
+        summary='Retained prior finding.',
+    )
+    rendered = render_review_comment(report)
+    assert '**Findings:** 1' in rendered
+    assert 'Missing CSRF check' in rendered
+    assert '| unverified |' in rendered
+
+    calls = []
+
+    def fake_runner(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[2] == '--paginate':
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps([
+                    [{'id': 50, 'body': f'{STICKY_MARKER}\nspoofed', 'user': {'login': 'attacker'}}],
+                ]),
+                stderr='',
+            )
+        if argv[2] == 'user':
+            return SimpleNamespace(returncode=0, stdout=json.dumps({'login': 'amc-bot'}), stderr='')
+        return SimpleNamespace(returncode=0, stdout=json.dumps({'id': 99, 'html_url': 'https://github.com/a/b/pull/1#issuecomment-99'}), stderr='')
+
+    res = publish_pr_comment('https://github.com/a/b/pull/1', rendered, run_cmd_fn=fake_runner)
+    assert res['action'] == 'created'
+    assert calls[-1][0][3] == 'POST'
+    assert 'issues/1/comments' in calls[-1][0][4]

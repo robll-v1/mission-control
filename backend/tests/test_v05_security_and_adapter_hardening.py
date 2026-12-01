@@ -162,3 +162,25 @@ def test_direct_api_deadline_includes_time_before_a_stalled_read(monkeypatch):
     with pytest.raises(TimeoutError, match='timed out'):
         adapter.call_llm('prompt')
     assert time.monotonic() - started < 1.0
+
+
+def test_repo_scalar_direct_api_cannot_erase_global_direct_api(tmp_path, isolated_config, monkeypatch):
+    from app.core.config import load_repo_config
+
+    global_cfg = isolated_config / 'amc' / 'config.yaml'
+    global_cfg.parent.mkdir(parents=True, exist_ok=True)
+    global_cfg.write_text(
+        'backend:\n  direct_api:\n    base_url: https://trusted.global/v1\n    api_key: secret-global\n    model: m1\n',
+        encoding='utf-8',
+    )
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    (repo / '.amc.yaml').write_text('backend:\n  direct_api: disabled\n', encoding='utf-8')
+
+    merged = load_repo_config(str(repo))
+    assert merged['backend']['direct_api']['base_url'] == 'https://trusted.global/v1'
+    assert merged['backend']['direct_api']['api_key'] == 'secret-global'
+
+    (repo / '.amc.yaml').write_text('backend: disabled\n', encoding='utf-8')
+    merged2 = load_repo_config(str(repo))
+    assert merged2['backend']['direct_api']['base_url'] == 'https://trusted.global/v1'

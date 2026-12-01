@@ -77,13 +77,15 @@ claude mcp add mission-control -- uvx agent-mission-control mcp
 # 终端审查未提交改动（可选 --verify-with auto 用第二个本地 CLI 对发现项做冷证伪）
 uvx agent-mission-control review --backend codex --reasoning high --verify-with auto --format json --exit-code
 
-# 或直接运行同快照双模型盲审（2 个不同本地 CLI 并行独立审，仅对 1/2 独有分歧定向冷证伪）
-uvx agent-mission-control review --jury --format json --exit-code
+# 或配合内置审查预设（security / concurrency / api / performance / correctness）运行同快照双模型盲审
+uvx agent-mission-control review --jury --preset security --format json --exit-code
 
-# 或原子导出 SARIF 2.1.0 报告接入 GitHub Code Scanning / VS Code SARIF Viewer（支持 --include/--exclude 范围过滤）
+# 或原子导出 SARIF 2.1.0（支持 --include/--exclude 范围过滤），或向 GitHub PR 发布幂等置顶评论
 uvx agent-mission-control review --jury --exclude 'dist/**' --format sarif -o amc.sarif.json --exit-code
+uvx agent-mission-control review https://github.com/owner/repo/pull/123 --jury --post-comment --dry-run
 
-# 或直接启动本地 Web 工作台（内置 React 静态包，无需 Node.js）
+# 或查看本地多轮审查统计 / 启动本地 Web 工作台（内置 React 静态包，无需 Node.js）
+uvx agent-mission-control stats --here
 uvx agent-mission-control start
 ```
 
@@ -91,8 +93,9 @@ uvx agent-mission-control start
 
 ```bash
 pipx install agent-mission-control   # 或：pip install agent-mission-control
-amc review      # 命令行审查
-amc start       # 启动 127.0.0.1 本地工作台（amc stop 停止）
+amc review      # 命令行审查（支持 --preset、--include/--exclude、--jury、--post-comment、--format sarif -o）
+amc stats       # 查看 SQLite 多轮审查统计（轮次、问题分布、冷证伪率与 2/2 盲审共识）
+amc start       # 启动 127.0.0.1 本地工作台，支持导出 Markdown 与 SARIF（amc stop 停止）
 amc doctor      # 不调用大模型的静态探针，检查 CLI 参数与推理档位
 ```
 

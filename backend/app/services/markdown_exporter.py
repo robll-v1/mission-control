@@ -71,13 +71,15 @@ def task_to_markdown(task, *, findings, attestations=None, runs=None) -> str:
         if _get(finding, 'line') is not None:
             location = f'{location}:{_get(finding, "line")}'
         evidence = by_finding.get(str(_get(finding, 'id', '')), [])
-        jury_backends = {
-            _get(att, 'backend') for att in evidence
-            if _get(att, 'kind') == 'independent_review' and _get(att, 'backend')
-        }
+        jury_by_rev: dict[str, set[str]] = defaultdict(set)
+        for att in evidence:
+            if _get(att, 'kind') == 'independent_review' and _get(att, 'backend'):
+                rev_key = str(_get(att, 'review_revision', '') or '')
+                jury_by_rev[rev_key].add(str(_get(att, 'backend')))
+        max_jury = max((len(backends) for backends in jury_by_rev.values()), default=0)
         stances = sorted({_enum(_get(att, 'stance')).lower() for att in evidence
                           if _get(att, 'kind') != 'independent_review' and _get(att, 'stance')})
-        verification = f'{len(jury_backends)}/2' if jury_backends else ''
+        verification = f'{max_jury}/2' if max_jury else ''
         if stances:
             verification = '; '.join(filter(None, [verification, ', '.join(stances)]))
         lines.append('| ' + ' | '.join((

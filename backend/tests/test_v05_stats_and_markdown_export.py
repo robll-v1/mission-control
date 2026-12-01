@@ -203,3 +203,25 @@ def test_markdown_export_route_inline_download_and_missing_task(monkeypatch, tmp
     assert download.headers['content-disposition'] == f'attachment; filename="amc-review-{task.id}.md"'
     assert client.get('/api/tasks/missing/export/markdown', headers=headers).status_code == 404
     db.close()
+
+
+def test_cross_revision_independent_reviews_are_not_counted_as_jury_consensus(tmp_path):
+    db = Database(str(tmp_path / 'revs.sqlite'))
+    task = _task(db, task_id='t-rev', repo=tmp_path)
+    finding = _finding(task.id, 'f-rev', severity='high', status='persistent', title='Cross-round finding')
+    db.save_findings([finding], task_id=task.id, synced_round=2)
+    db.save_attestations([
+        FindingAttestation(
+            task_id=task.id, finding_id='f-rev', kind='independent_review',
+            backend='codex', review_revision='sha-round-1',
+        ),
+        FindingAttestation(
+            task_id=task.id, finding_id='f-rev', kind='independent_review',
+            backend='claude-code', review_revision='sha-round-2',
+        ),
+    ])
+    stats = compute_review_stats(db)
+    assert stats['verification']['blind_jury_consensus_findings'] == 0
+    md = task_to_markdown(task, findings=db.list_findings(task.id), attestations=db.list_attestations(task.id))
+    assert '| 1/2 |' in md and '| 2/2 |' not in md
+    db.close()

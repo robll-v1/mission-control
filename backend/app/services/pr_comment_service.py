@@ -71,6 +71,35 @@ def render_review_comment(report_or_jury: Any, *, verification: dict | None = No
                           tracked_findings: list | None = None, pr_url: str | None = None) -> str:
     jury = isinstance(report_or_jury, dict)
     findings = list(_get(report_or_jury, 'findings', default=[]) or [])
+    if not jury:
+        unverified = list(_get(report_or_jury, 'unverified_findings', default=[]) or [])
+        if unverified:
+            existing_fps = {
+                str(_get(f, 'fingerprint', default='') or '') or compute_fingerprint(
+                    str(_get(f, 'path', default='') or ''),
+                    str(_get(f, 'category', default='') or ''),
+                    str(_get(f, 'summary', 'title', default='') or ''),
+                )
+                for f in findings
+            }
+            for retained in unverified:
+                rfp = str(_get(retained, 'fingerprint', default='') or '') or compute_fingerprint(
+                    str(_get(retained, 'path', default='') or ''),
+                    str(_get(retained, 'category', default='') or ''),
+                    str(_get(retained, 'summary', 'title', default='') or ''),
+                )
+                if rfp in existing_fps:
+                    continue
+                existing_fps.add(rfp)
+                findings.append({
+                    'severity': _get(retained, 'severity', default='medium'),
+                    'path': _get(retained, 'path', default=None),
+                    'line': _get(retained, 'line', default=None),
+                    'category': _get(retained, 'category', default=''),
+                    'summary': _get(retained, 'summary', 'title', default=''),
+                    'status': 'unverified',
+                    'fingerprint': rfp,
+                })
     raw_verdict = _get(report_or_jury, 'verdict', default='unknown')
     verdict = str(getattr(raw_verdict, 'value', raw_verdict)).upper()
     if verdict.startswith('REVIEWVERDICT.'):
@@ -178,6 +207,23 @@ def publish_pr_comment(pr_url: str, body: str, *, dry_run: bool = False, run_cmd
            for comment in comments):
         raise RuntimeError('gh API comment listing returned malformed comment entries')
     matches = [c for c in comments if STICKY_MARKER in str(c.get('body') or '')]
+    if matches and any(isinstance(c.get('user'), dict) and c['user'].get('login') for c in matches):
+        viewer_login: str | None = None
+        try:
+            viewer_res = runner(['gh', 'api', 'user'])
+            viewer_data = _json_result(viewer_res, 'viewer lookup')
+            if isinstance(viewer_data, dict) and isinstance(viewer_data.get('login'), str):
+                viewer_login = viewer_data['login'].strip().lower() or None
+        except Exception:
+            viewer_login = None
+        if viewer_login:
+            matches = [
+                c for c in matches
+                if isinstance(c.get('user'), dict)
+                and str(c['user'].get('login') or '').strip().lower() == viewer_login
+            ]
+        else:
+            matches = [c for c in matches if not (isinstance(c.get('user'), dict) and c['user'].get('login'))]
     existing = max(matches, key=lambda c: int(c.get('id') or 0)) if matches else None
     action = 'updated' if existing else 'created'
     endpoint = f'repos/{owner}/{repo}/issues/comments/{existing["id"]}' if existing else f'repos/{owner}/{repo}/issues/{pr_number}/comments'
