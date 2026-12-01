@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import os
 import queue
@@ -28,6 +29,7 @@ from app.core.finding_tracker import FindingTracker
 from app.core.github_ingest import fetch_pull_request
 from app.core.mission_engine import MissionEngine
 from app.core.models import EventLevel, Run, RunSettings, Task, TaskStatus
+from app.core.path_filter import filter_review_paths, filter_unified_diff
 from app.core.proc import (
     mark_termination_requested,
     spawn_managed_process,
@@ -1096,6 +1098,21 @@ class ExecutionService:
         )
         return result
 
+    def _review_scope(self, task: Task) -> dict | None:
+        path = self.artifacts.task_dir(task.id) / 'context' / 'review_scope.json'
+        if not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        return {
+            'include_paths': list(data.get('include_paths') or []),
+            'exclude_paths': list(data.get('exclude_paths') or []),
+        }
+
     def _refresh_pull_request_snapshot(self, task: Task) -> Task:
         if task.source_type != 'pull_request' or not task.source_url:
             return task
@@ -1113,6 +1130,17 @@ class ExecutionService:
             )
             raise PullRequestRefreshError(f'failed to refresh latest PR snapshot: {exc}') from exc
 
+        scope = self._review_scope(task)
+        if scope is not None:
+            from dataclasses import replace
+
+            kept, _ = filter_review_paths(pull_request.changed_files, include_patterns=scope['include_paths'], exclude_patterns=scope['exclude_paths'])
+            allowed = set(kept)
+            pull_request = replace(
+                pull_request,
+                files=[item for item in pull_request.files if str(item.get('filename', '')).strip() in allowed],
+                review_comments=[item for item in pull_request.review_comments if not item.get('path') or item['path'] in allowed],
+            )
         raw_pr = pull_request.raw_pr
         # Field update, not save_task(task): `task` was read before the
         # network call, and saving it would roll back an abort made meanwhile.
@@ -1172,6 +1200,10 @@ class ExecutionService:
         head_sha, snapshot_sha, base, changed_files, patch = capture_local_snapshot(
             str(repo), task.pr_base_ref, generated_paths=generated_paths,
         )
+        scope = self._review_scope(task)
+        if scope is not None:
+            changed_files, _ = filter_review_paths(changed_files, include_patterns=scope['include_paths'], exclude_patterns=scope['exclude_paths'])
+            patch = filter_unified_diff(patch, set(changed_files))
         uncovered_submodules = detect_dirty_submodules(str(repo))
         # Field update, not save_task(task): saving the object read before
         # the snapshot would roll back an abort accepted while it was taken.

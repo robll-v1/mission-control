@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import tempfile
 import os
 import re
 import signal
@@ -87,6 +88,36 @@ if os.environ.get('AMC_FORCE_COLOR'):
 _SYM_OK = '[OK]'
 _SYM_WARN = '[!]'
 _SYM_FAIL = '[x]'
+_REVIEW_OUTPUT_PATH: Path | None = None
+
+
+def _write_review_output(text: str, output_format: str) -> None:
+    """Atomically write review output beside its destination."""
+    path = _REVIEW_OUTPUT_PATH
+    if path is None:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        return
+    temp_path = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_path, path)
+        temp_path = None
+    except OSError as exc:
+        _eprint(f'Could not write {output_format} report to {path}: {exc}')
+        sys.exit(2)
+    finally:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+    _eprint(f'Wrote {output_format} report to {path}')
 
 
 def _color(code: str, msg: str) -> str:
@@ -150,6 +181,9 @@ def _eprint(msg: str = '') -> None:
 def _print_json(payload: dict) -> None:
     """Write machine-readable output as UTF-8 even when the console codepage differs."""
     text = json.dumps(payload, indent=2, ensure_ascii=False) + '\n'
+    if _REVIEW_OUTPUT_PATH is not None:
+        _write_review_output(text, 'json' if not payload.get('version') else 'sarif')
+        return
     stream = getattr(sys.stdout, 'buffer', None)
     if stream is not None:
         stream.write(text.encode('utf-8'))
@@ -192,6 +226,8 @@ def _review_error(
 
         summary = ' '.join([message, *hints])
         _print_json(error_to_sarif(message=summary, code=code, recoverable=recoverable))
+    elif _REVIEW_OUTPUT_PATH is not None:
+        _write_review_output(f'# Review failed\n\n{message}\n\n' + '\n'.join(f'- {hint}' for hint in hints) + '\n', 'markdown')
     sys.exit(2)
 
 
@@ -1607,13 +1643,17 @@ validation:
 
 # ── review command ─────────────────────────────────────────────────────
 
-def cmd_review(args: argparse.Namespace) -> None:
+def _cmd_review_impl(args: argparse.Namespace) -> None:
     """Run a code review (SDK-based, no server needed)."""
     import shutil
 
     # Save user's working directory BEFORE chdir
     user_cwd = os.getcwd()
     output_format = args.format
+    global _REVIEW_OUTPUT_PATH
+    raw_output = getattr(args, 'output', None)
+    _REVIEW_OUTPUT_PATH = None
+    _REVIEW_OUTPUT_PATH = (Path(raw_output).expanduser() if Path(raw_output).expanduser().is_absolute() else Path(user_cwd) / Path(raw_output).expanduser()) if raw_output else None
     if args.rounds < 1:
         _review_error(
             f'--rounds must be a positive integer: got {args.rounds}.',
@@ -1760,6 +1800,8 @@ def cmd_review(args: argparse.Namespace) -> None:
                             uncovered_submodules=dirty_subs,
                         )
                     )
+                elif _REVIEW_OUTPUT_PATH is not None:
+                    _write_review_output(f'# No changes\n\n{message}\n', 'markdown')
                 sys.exit(0)
 
     is_jury = bool(getattr(args, 'jury', False))
@@ -1872,6 +1914,8 @@ def cmd_review(args: argparse.Namespace) -> None:
                 pr_url=pr_url,
                 base=base,
                 review_focus=args.focus or '',
+                include_paths=getattr(args, 'include_paths', None),
+                exclude_paths=getattr(args, 'exclude_paths', None),
             )
             adapters_map = {name: get_adapter(name) for name in AVAILABLE_BACKENDS}
             mission_obj = getattr(engine, '_engine', None) or getattr(engine, '_mission')
@@ -1894,26 +1938,40 @@ def cmd_review(args: argparse.Namespace) -> None:
                 falsify_disagreements=falsify,
                 timeout_sec=timeout,
             )
+            jury_res['excluded_files'] = list(getattr(engine, '_last_excluded_files', []))
             if output_format == 'json':
                 _print_json(jury_res)
             elif output_format == 'sarif':
                 from app.services.sarif_exporter import jury_result_to_sarif
 
-                _print_json(jury_result_to_sarif(jury_res, repo_root=repo_path))
+                sarif = jury_result_to_sarif(jury_res, repo_root=repo_path)
+                if jury_res.get('excluded_files') and sarif.get('runs'):
+                    sarif['runs'][0].setdefault('properties', {})['excluded_files'] = jury_res['excluded_files']
+                _print_json(sarif)
             else:
-                marker = _SYM_OK if jury_res.get('passed') else _SYM_FAIL
-                print(f'{marker} Blind Jury Verdict: {jury_res.get("verdict", "failed")}')
-                print(f'   Jurors: {", ".join(jury_res.get("jurors") or [])}')
-                if jury_res.get('summary'):
-                    print(f'   {jury_res["summary"]}')
-                uncovered_jury_subs = jury_res.get('uncovered_submodules') or []
-                if uncovered_jury_subs:
-                    print(
-                        f'{_SYM_WARN} Uncovered submodule(s) (uncommitted changes excluded from parent snapshot): '
-                        f'{", ".join(uncovered_jury_subs)}'
-                    )
-                if jury_res.get('error'):
-                    print(f'{_SYM_WARN} Error: {jury_res["error"]}')
+                from contextlib import redirect_stdout
+                from io import StringIO
+                buffer = StringIO()
+                with redirect_stdout(buffer):
+                    marker = _SYM_OK if jury_res.get('passed') else _SYM_FAIL
+                    print(f'{marker} Blind Jury Verdict: {jury_res.get("verdict", "failed")}')
+                    print(f'   Jurors: {", ".join(jury_res.get("jurors") or [])}')
+                    if jury_res.get('summary'):
+                        print(f'   {jury_res["summary"]}')
+                    if jury_res.get('excluded_files'):
+                        print(f'   Excluded {len(jury_res["excluded_files"])} file(s) by scope filter')
+                    uncovered_jury_subs = jury_res.get('uncovered_submodules') or []
+                    if uncovered_jury_subs:
+                        print(
+                            f'{_SYM_WARN} Uncovered submodule(s) (uncommitted changes excluded from parent snapshot): '
+                            f'{", ".join(uncovered_jury_subs)}'
+                        )
+                    if jury_res.get('error'):
+                        print(f'{_SYM_WARN} Error: {jury_res["error"]}')
+                if _REVIEW_OUTPUT_PATH is not None:
+                    _write_review_output(buffer.getvalue(), 'markdown')
+                else:
+                    sys.stdout.write(buffer.getvalue())
             if not jury_res.get('ok'):
                 sys.exit(2)
             if args.exit_code and not jury_res.get('passed'):
@@ -1928,6 +1986,8 @@ def cmd_review(args: argparse.Namespace) -> None:
             max_rounds=max_rounds,
             timeout_sec=timeout,
             incremental=not getattr(args, 'no_incremental', False),
+            include_paths=getattr(args, 'include_paths', None),
+            exclude_paths=getattr(args, 'exclude_paths', None),
         )
     except KeyboardInterrupt:
         _eprint(f'\n{_SYM_FAIL} Review interrupted.')
@@ -1994,16 +2054,25 @@ def cmd_review(args: argparse.Namespace) -> None:
             except Exception as exc:
                 _eprint(f'{_SYM_WARN} Could not load tracked findings for SARIF metadata: {exc}')
                 tracked_for_sarif = None
-        _print_json(
-            report_to_sarif(
-                report,
-                verification=verification_result,
-                tracked_findings=tracked_for_sarif,
-                repo_root=repo_path,
-            )
+        sarif = report_to_sarif(
+            report,
+            verification=verification_result,
+            tracked_findings=tracked_for_sarif,
+            repo_root=repo_path,
         )
+        if getattr(report, 'excluded_files', None) and sarif.get('runs'):
+            sarif['runs'][0].setdefault('properties', {})['excluded_files'] = report.excluded_files
+        _print_json(sarif)
     else:
-        _print_review_markdown(report, verification=verification_result)
+        if _REVIEW_OUTPUT_PATH is not None:
+            from contextlib import redirect_stdout
+            from io import StringIO
+            buffer = StringIO()
+            with redirect_stdout(buffer):
+                _print_review_markdown(report, verification=verification_result)
+            _write_review_output(buffer.getvalue(), 'markdown')
+        else:
+            _print_review_markdown(report, verification=verification_result)
 
     verdict = str(getattr(report.verdict, 'value', report.verdict))
     if report.error is not None:
@@ -2015,6 +2084,15 @@ def cmd_review(args: argparse.Namespace) -> None:
     if args.exit_code and not report.passed:
         sys.exit(1)
     sys.exit(0)
+
+
+def cmd_review(args: argparse.Namespace) -> None:
+    """Run review and clear per-invocation output routing even on exit paths."""
+    global _REVIEW_OUTPUT_PATH
+    try:
+        _cmd_review_impl(args)
+    finally:
+        _REVIEW_OUTPUT_PATH = None
 
 
 def _report_to_json(report, *, verification: dict | None = None) -> dict:
@@ -2046,6 +2124,8 @@ def _report_to_json(report, *, verification: dict | None = None) -> dict:
     }
     if getattr(report, 'metrics', None):
         output['metrics'] = report.metrics
+    if getattr(report, 'excluded_files', None):
+        output['excluded_files'] = report.excluded_files
 
     # Incremental info
     if report.is_incremental:
@@ -2116,6 +2196,9 @@ def _print_review_markdown(report, *, verification: dict | None = None) -> None:
     marker = _SYM_OK if report.passed else _SYM_FAIL
     print(f'{marker} Verdict: {report.verdict}')
     print(f'   Rounds: {report.rounds_executed} | Duration: {report.duration_sec:.1f}s')
+    excluded_files = getattr(report, 'excluded_files', None) or []
+    if excluded_files:
+        print(f'   Excluded {len(excluded_files)} file(s) by scope filter')
 
     if report.is_incremental:
         print(f'   Mode: incremental (since {report.previous_sha[:7]})')
@@ -2312,6 +2395,12 @@ def main() -> None:
                           help='Positive integer, max review rounds (default: 1)')
     review_p.add_argument('--format', choices=['markdown', 'json', 'sarif'], default='markdown',
                           help='Output format (json/sarif: stdout is machine-readable JSON only; progress goes to stderr)')
+    review_p.add_argument('--include', '--path', '-p', dest='include_paths', action='append', default=None,
+                          help='Include paths matching this glob (repeatable)')
+    review_p.add_argument('--exclude', '-x', dest='exclude_paths', action='append', default=None,
+                          help='Exclude paths matching this glob (repeatable)')
+    review_p.add_argument('--output', '-o', dest='output', default=None,
+                          help='Write the formatted report atomically to this file')
     review_p.add_argument('--focus', '-f', default=None, help='Review focus (e.g. "security", "performance")')
     review_p.add_argument('--timeout', type=int, default=600,
                           help='Positive integer, per-round timeout in seconds (default: 600)')
