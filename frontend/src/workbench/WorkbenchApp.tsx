@@ -614,6 +614,34 @@ export function WorkbenchApp() {
     }
   }
 
+  const handleExportSarif = async () => {
+    if (!selectedTaskId) return
+    try {
+      const response = await fetch(`/api/tasks/${encodeURIComponent(selectedTaskId)}/export/sarif?download=1`)
+      if (!response.ok) {
+        const text = await response.text()
+        let message = text
+        try {
+          const payload = JSON.parse(text) as { detail?: unknown }
+          if (typeof payload.detail === 'string') message = payload.detail
+        } catch {
+          // Keep non-JSON error text as-is.
+        }
+        throw new Error(message || `Request failed (${response.status})`)
+      }
+      const blobUrl = URL.createObjectURL(await response.blob())
+      const anchor = document.createElement('a')
+      anchor.href = blobUrl
+      anchor.download = `amc-${selectedTaskId.replace(/[^A-Za-z0-9_-]/g, '_')}.sarif.json`
+      document.body.append(anchor)
+      anchor.click()
+      anchor.remove()
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000)
+    } catch (err) {
+      setNotice({ tone: 'error', text: errorMessage(err, (m) => m.errors.exportSarif) })
+    }
+  }
+
   const handleDeleteReview = async () => {
     if (!selectedTaskId) return
     if (!confirmDelete) {
@@ -1034,6 +1062,13 @@ export function WorkbenchApp() {
                       onClick={() => void handleExportSummary()}
                     >
                       {t.workbench.export}
+                    </button>
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-secondary wb-btn-sm"
+                      onClick={() => void handleExportSarif()}
+                    >
+                      {t.workbench.exportSarif}
                     </button>
                     {selectedTask.worktree_path && (
                       <button
