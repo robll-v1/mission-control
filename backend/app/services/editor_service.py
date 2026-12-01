@@ -286,16 +286,7 @@ def _read_repo_file_without_symlinks(
     *,
     raw_repo_root: Path | None = None,
 ) -> bytes:
-    """Read by walking directory descriptors so no path component can be swapped to a symlink."""
-    if not (
-        os.name == 'posix'
-        and hasattr(os, 'O_DIRECTORY')
-        and hasattr(os, 'O_NOFOLLOW')
-        and os.open in getattr(os, 'supports_dir_fd', set())
-    ):
-        resolved, _ = resolve_repo_file(str(repo_root), requested_path)
-        return _read_bounded_regular_file(resolved, max_bytes)
-
+    """Read without traversing any symlinked directory or file inside ``repo_root``."""
     req = Path(requested_path)
     lexical = req if req.is_absolute() else repo_root / req
     # Normalize dot and parent components without resolving symlinks.
@@ -313,6 +304,20 @@ def _read_repo_file_without_symlinks(
     parts = [part for part in relative.parts if part not in ('', '.')]
     if not parts or any(part == '..' for part in parts):
         raise PathAccessError('file path is invalid')
+
+    if not (
+        os.name == 'posix'
+        and hasattr(os, 'O_DIRECTORY')
+        and hasattr(os, 'O_NOFOLLOW')
+        and os.open in getattr(os, 'supports_dir_fd', set())
+    ):
+        is_junction = getattr(os.path, 'isjunction', lambda _p: False)
+        current = repo_root
+        for part in parts:
+            current = current / part
+            if current.is_symlink() or is_junction(current):
+                raise PathAccessError('target path cannot traverse symlinks')
+        return _read_bounded_regular_file(current, max_bytes)
 
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_BINARY', 0)
