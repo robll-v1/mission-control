@@ -10,8 +10,11 @@ Supports two wire formats:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import threading
+import time
 from dataclasses import dataclass, field
 
 import httpx
@@ -27,19 +30,23 @@ class DirectAPIConfig:
     timeout: float = 300.0  # 5 minutes per request
     max_tokens: int = 16384
     temperature: float = 0.1
+    headers: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_amc_config(cls, cfg: dict) -> 'DirectAPIConfig':
         """Load from amc config dict (backend.direct_api section)."""
         direct = cfg.get('backend', {}).get('direct_api', {})
+        key_env = direct.get('api_key_env', '')
         return cls(
             base_url=direct.get('base_url', ''),
-            api_key=direct.get('api_key', ''),
+            # api_key_env is resolved only from trusted config by the caller.
+            api_key=(os.environ.get(key_env, '') if isinstance(key_env, str) and key_env else '') or direct.get('api_key', ''),
             model=direct.get('model', ''),
             wire_api=direct.get('wire_api', 'responses'),
             timeout=float(direct.get('timeout', 300)),
             max_tokens=int(direct.get('max_tokens', 16384)),
             temperature=float(direct.get('temperature', 0.1)),
+            headers=direct.get('headers', {}) if isinstance(direct.get('headers', {}), dict) else {},
         )
 
     @classmethod
@@ -135,14 +142,7 @@ class DirectAPIAdapter:
 
     def _call_responses_api(self, prompt: str, *, system: str = '') -> str:
         """Call OpenAI Responses API with streaming."""
-        url = f"{self.config.base_url.rstrip('/')}/responses"
-        payload = self._build_responses_payload(prompt, system=system)
-        headers = self._build_headers()
-
-        with httpx.Client(timeout=self.config.timeout) as client:
-            with client.stream('POST', url, json=payload, headers=headers) as resp:
-                resp.raise_for_status()
-                return self._collect_responses_stream(resp.iter_lines())
+        return self._run_async(self._async_call_responses_api(prompt, system=system))
 
     async def _async_call_responses_api(self, prompt: str, *, system: str = '') -> str:
         """Async call to OpenAI Responses API with streaming."""
@@ -150,10 +150,15 @@ class DirectAPIAdapter:
         payload = self._build_responses_payload(prompt, system=system)
         headers = self._build_headers()
 
-        async with httpx.AsyncClient(timeout=self.config.timeout) as client:
-            async with client.stream('POST', url, json=payload, headers=headers) as resp:
-                resp.raise_for_status()
-                return await self._async_collect_responses_stream(resp.aiter_lines())
+        deadline = time.monotonic() + float(self.config.timeout)
+        try:
+            async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                async with httpx.AsyncClient(timeout=self._bounded_http_timeout(deadline)) as client:
+                    async with client.stream('POST', url, json=payload, headers=headers) as resp:
+                        resp.raise_for_status()
+                        return await self._async_collect_responses_stream(self._async_iter_sse_lines(resp.aiter_bytes(), deadline))
+        except TimeoutError as exc:
+            raise TimeoutError('Direct API request timed out') from exc
 
     def _build_responses_payload(self, prompt: str, *, system: str = '') -> dict:
         input_msgs = []
@@ -208,14 +213,7 @@ class DirectAPIAdapter:
 
     def _call_chat_api(self, prompt: str, *, system: str = '') -> str:
         """Call OpenAI Chat Completions API with streaming."""
-        url = f"{self.config.base_url.rstrip('/')}/v1/chat/completions"
-        payload = self._build_chat_payload(prompt, system=system)
-        headers = self._build_headers()
-
-        with httpx.Client(timeout=self.config.timeout) as client:
-            with client.stream('POST', url, json=payload, headers=headers) as resp:
-                resp.raise_for_status()
-                return self._collect_chat_stream(resp.iter_lines())
+        return self._run_async(self._async_call_chat_api(prompt, system=system))
 
     async def _async_call_chat_api(self, prompt: str, *, system: str = '') -> str:
         """Async call to Chat Completions API with streaming."""
@@ -223,10 +221,15 @@ class DirectAPIAdapter:
         payload = self._build_chat_payload(prompt, system=system)
         headers = self._build_headers()
 
-        async with httpx.AsyncClient(timeout=self.config.timeout) as client:
-            async with client.stream('POST', url, json=payload, headers=headers) as resp:
-                resp.raise_for_status()
-                return await self._async_collect_chat_stream(resp.aiter_lines())
+        deadline = time.monotonic() + float(self.config.timeout)
+        try:
+            async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                async with httpx.AsyncClient(timeout=self._bounded_http_timeout(deadline)) as client:
+                    async with client.stream('POST', url, json=payload, headers=headers) as resp:
+                        resp.raise_for_status()
+                        return await self._async_collect_chat_stream(self._async_iter_sse_lines(resp.aiter_bytes(), deadline))
+        except TimeoutError as exc:
+            raise TimeoutError('Direct API request timed out') from exc
 
     def _build_chat_payload(self, prompt: str, *, system: str = '') -> dict:
         messages = []
@@ -284,66 +287,100 @@ class DirectAPIAdapter:
     # ── Shared helpers ────────────────────────────────────────────────
 
     def _build_headers(self) -> dict:
-        return {
+        headers = {
             'Content-Type': 'application/json',
             'Authorization': f'Bearer {self.config.api_key}',
         }
+        headers.update(self.config.headers)
+        return headers
+
+    @staticmethod
+    def _bounded_http_timeout(deadline: float) -> httpx.Timeout:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('Direct API request timed out')
+        return httpx.Timeout(remaining)
+
+    @staticmethod
+    def _run_async(coro) -> str:
+        """Run the async transport from sync callers, including callers on an active event loop."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+
+        result: list[str] = []
+        errors: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                result.append(asyncio.run(coro))
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=run, name='direct-api-sync-bridge')
+        thread.start()
+        thread.join()
+        if errors:
+            raise errors[0]
+        return result[0]
+
+    @staticmethod
+    async def _async_iter_sse_lines(chunks, deadline: float):
+        pending = bytearray()
+        async for chunk in chunks:
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Direct API request timed out')
+            pending.extend(chunk)
+            while b'\n' in pending:
+                line, _, rest = pending.partition(b'\n')
+                pending = bytearray(rest)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Direct API request timed out')
+                yield line.rstrip(b'\r').decode('utf-8', errors='replace')
+        if time.monotonic() >= deadline:
+            raise TimeoutError('Direct API request timed out')
+        if pending:
+            yield pending.rstrip(b'\r').decode('utf-8', errors='replace')
 
 
-def resolve_direct_api_config(amc_cfg: dict) -> DirectAPIConfig:
-    """Resolve DirectAPIConfig from amc config + codex/opencode fallback.
+def resolve_direct_api_config(
+    amc_cfg: dict,
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+    api_key_env: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> DirectAPIConfig:
+    """Resolve settings with explicit > environment > global AMC config.
 
-    Priority:
-    1. Explicit backend.direct_api section in amc config
-    2. Auto-detect from ~/.codex/config.toml (Codex CLI — preferred)
-    3. Auto-detect from opencode.json
-    4. Environment variables (AMC_API_BASE_URL, AMC_API_KEY, AMC_MODEL)
+    Callers pass the layered AMC config, whose repository layer has already
+    had transport/auth fields removed. Codex and OpenCode files are legacy
+    fallbacks only, and never override an explicit/environment/global value.
     """
-    # Try explicit config
-    cfg = DirectAPIConfig.from_amc_config(amc_cfg)
-    if cfg.is_valid():
-        return cfg
-
-    # Try Codex config (preferred — has correct wire_api and model)
-    codex_cfg = DirectAPIConfig.from_codex_config()
-    if codex_cfg and codex_cfg.is_valid():
-        return codex_cfg
-
-    # Try opencode.json fallback
-    oc_cfg = DirectAPIConfig.from_opencode_config()
-
-    # Merge: use amc model if available, detected credentials as fallback
     backend_cfg = amc_cfg.get('backend', {})
+    direct = backend_cfg.get('direct_api', {}) if isinstance(backend_cfg, dict) else {}
+    if not isinstance(direct, dict):
+        direct = {}
+    codex_cfg = DirectAPIConfig.from_codex_config()
+    oc_cfg = DirectAPIConfig.from_opencode_config()
     default_backend = backend_cfg.get('default', 'opencode')
-    model = (
-        backend_cfg.get('direct_api', {}).get('model')
-        or backend_cfg.get('model')
-        or backend_cfg.get(default_backend, {}).get('model')
-        or (codex_cfg.model if codex_cfg else '')
-        or os.environ.get('AMC_MODEL', '')
-    )
-
-    base_url = (
-        cfg.base_url
-        or (codex_cfg.base_url if codex_cfg else '')
-        or (oc_cfg.base_url if oc_cfg else '')
-        or os.environ.get('AMC_API_BASE_URL', '')
-    )
-    api_key = (
-        cfg.api_key
-        or (codex_cfg.api_key if codex_cfg else '')
-        or (oc_cfg.api_key if oc_cfg else '')
-        or os.environ.get('AMC_API_KEY', '')
-    )
-    wire_api = (
-        cfg.wire_api
-        if cfg.base_url  # only use amc wire_api if base_url was explicitly set
-        else (codex_cfg.wire_api if codex_cfg else 'responses')
-    )
+    fallback_agent = backend_cfg.get(default_backend, {}) if isinstance(backend_cfg, dict) else {}
+    model_value = model or os.environ.get('AMC_MODEL', '') or direct.get('model') or backend_cfg.get('model', '') or (fallback_agent.get('model', '') if isinstance(fallback_agent, dict) else '') or (codex_cfg.model if codex_cfg else '')
+    base_value = base_url or os.environ.get('AMC_API_BASE_URL', '') or direct.get('base_url', '') or (codex_cfg.base_url if codex_cfg else '') or (oc_cfg.base_url if oc_cfg else '')
+    key_env = api_key_env or direct.get('api_key_env', '')
+    key_from_env = os.environ.get(key_env, '') if isinstance(key_env, str) and key_env else ''
+    key_value = api_key or os.environ.get('AMC_API_KEY', '') or key_from_env or direct.get('api_key', '') or (codex_cfg.api_key if codex_cfg else '') or (oc_cfg.api_key if oc_cfg else '')
+    wire_api = direct.get('wire_api') or (codex_cfg.wire_api if codex_cfg else 'responses')
 
     return DirectAPIConfig(
-        base_url=base_url,
-        api_key=api_key,
-        model=model,
+        base_url=base_value,
+        api_key=key_value,
+        model=model_value,
         wire_api=wire_api,
+        timeout=float(direct.get('timeout', 300)),
+        max_tokens=int(direct.get('max_tokens', 16384)),
+        temperature=float(direct.get('temperature', 0.1)),
+        headers=headers if headers is not None else (direct.get('headers', {}) if isinstance(direct.get('headers', {}), dict) else {}),
     )

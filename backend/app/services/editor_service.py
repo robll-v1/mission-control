@@ -279,6 +279,77 @@ def _read_bounded_regular_file(path: Path, max_bytes: int) -> bytes:
     return data
 
 
+def _read_repo_file_without_symlinks(
+    repo_root: Path,
+    requested_path: str,
+    max_bytes: int,
+    *,
+    raw_repo_root: Path | None = None,
+) -> bytes:
+    """Read by walking directory descriptors so no path component can be swapped to a symlink."""
+    if not (
+        os.name == 'posix'
+        and hasattr(os, 'O_DIRECTORY')
+        and hasattr(os, 'O_NOFOLLOW')
+        and os.open in getattr(os, 'supports_dir_fd', set())
+    ):
+        resolved, _ = resolve_repo_file(str(repo_root), requested_path)
+        return _read_bounded_regular_file(resolved, max_bytes)
+
+    req = Path(requested_path)
+    lexical = req if req.is_absolute() else repo_root / req
+    # Normalize dot and parent components without resolving symlinks.
+    lexical = Path(os.path.abspath(lexical))
+    try:
+        relative = lexical.relative_to(repo_root)
+    except ValueError as exc:
+        if raw_repo_root is not None and req.is_absolute():
+            try:
+                relative = lexical.relative_to(raw_repo_root)
+            except ValueError:
+                raise PathAccessError('file path escapes repository root') from exc
+        else:
+            raise PathAccessError('file path escapes repository root') from exc
+    parts = [part for part in relative.parts if part not in ('', '.')]
+    if not parts or any(part == '..' for part in parts):
+        raise PathAccessError('file path is invalid')
+
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_BINARY', 0)
+    opened: list[int] = []
+    fd = -1
+    try:
+        parent_fd = os.open(str(repo_root), directory_flags)
+        opened.append(parent_fd)
+        for part in parts[:-1]:
+            parent_fd = os.open(part, directory_flags, dir_fd=parent_fd)
+            opened.append(parent_fd)
+        fd = os.open(parts[-1], file_flags, dir_fd=parent_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PathAccessError('target path is not a regular file')
+        if st.st_size > max_bytes:
+            raise ValueError('file is too large for inline preview')
+        with os.fdopen(fd, 'rb') as handle:
+            fd = -1
+            data = handle.read(max_bytes + 1)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM):
+            raise PathAccessError('target path cannot be opened safely') from exc
+        raise FileNotFoundError('file not accessible') from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        for directory_fd in reversed(opened):
+            try:
+                os.close(directory_fd)
+            except OSError:
+                pass
+    if len(data) > max_bytes:
+        raise ValueError('file is too large for inline preview')
+    return data
+
+
 def read_file_snippet(
     repo_path: str,
     file_path: str,
@@ -291,8 +362,11 @@ def read_file_snippet(
         raise ValueError('line must be a positive integer')
     safe_ctx = max(0, min(int(context), 10))
     resolved, rel_path = resolve_repo_file(repo_path, file_path)
-
-    raw = _read_bounded_regular_file(resolved, _MAX_SNIPPET_FILE_BYTES)
+    raw_repo_root = Path(os.path.abspath(os.path.expanduser(repo_path)))
+    repo_root = raw_repo_root.resolve()
+    raw = _read_repo_file_without_symlinks(
+        repo_root, file_path, _MAX_SNIPPET_FILE_BYTES, raw_repo_root=raw_repo_root,
+    )
     if b'\x00' in raw[:8192]:
         raise ValueError('binary file cannot be previewed')
 

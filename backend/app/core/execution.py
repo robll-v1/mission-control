@@ -604,20 +604,22 @@ class ExecutionService:
             return was_aborted
 
     def cleanup_task_worktree(self, task_id: str, *, reason: str = 'manual') -> dict[str, object]:
-        task = self.db.get_task(task_id)
-        if task is None:
-            raise KeyError(f'task not found: {task_id}')
-        with self._lock:
-            if task_id in self._active:
-                raise RuntimeError('cannot cleanup worktree while a review round is running')
-        runs = self.db.list_runs(task_id)
-        latest_run = runs[-1] if runs else None
-        return self._cleanup_task_worktree(
-            task,
-            run_id=latest_run.id if latest_run is not None else None,
-            round_index=latest_run.round_index if latest_run is not None else None,
-            reason=reason,
-        )
+        if not self.try_reserve_task(task_id, 'cleanup'):
+            raise RuntimeError('cannot clean up worktree while an operation is active for this task')
+        try:
+            task = self.db.get_task(task_id)
+            if task is None:
+                raise KeyError(f'task not found: {task_id}')
+            runs = self.db.list_runs(task_id)
+            latest_run = runs[-1] if runs else None
+            return self._cleanup_task_worktree(
+                task,
+                run_id=latest_run.id if latest_run is not None else None,
+                round_index=latest_run.round_index if latest_run is not None else None,
+                reason=reason,
+            )
+        finally:
+            self.release_task(task_id, 'cleanup')
 
     def _run_task(
         self,
