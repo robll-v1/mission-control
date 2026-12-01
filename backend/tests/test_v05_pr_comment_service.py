@@ -130,3 +130,143 @@ def test_publish_rejects_malformed_listing():
             return SimpleNamespace(returncode=0, stdout=malformed, stderr='')
         with pytest.raises(RuntimeError, match='malformed|unexpected'):
             publish_pr_comment('https://github.com/a/b/pull/2', 'body', run_cmd_fn=runner)
+
+
+def _make_cli_args(repo, *, pr_url=None, **overrides):
+    from argparse import Namespace
+
+    values = dict(
+        repo=str(repo),
+        pr_url=pr_url,
+        base='main' if pr_url is None else None,
+        backend='opencode',
+        model=None,
+        reasoning=None,
+        rounds=1,
+        format='json',
+        focus=None,
+        timeout=10,
+        exit_code=False,
+        no_incremental=True,
+        verify_with=None,
+        jury=False,
+        jury_backends=None,
+        no_falsify_disagreements=False,
+        include_paths=None,
+        exclude_paths=None,
+        output=None,
+        post_comment=False,
+        dry_run=False,
+    )
+    values.update(overrides)
+    return Namespace(**values)
+
+
+def test_cli_post_comment_validation_errors(git_repo, isolated_config, monkeypatch, capsys):
+    import shutil
+    from app import cli
+
+    monkeypatch.setattr(cli, '_backend_executables', lambda: {'opencode': 'opencode'})
+    monkeypatch.setattr(shutil, 'which', lambda _cmd: '/bin/fake')
+    # Make a local change so local preflight reaches --post-comment check
+    (git_repo / 'changed.py').write_text('x = 1\n', encoding='utf-8')
+
+    with pytest.raises(SystemExit) as exc1:
+        cli.cmd_review(_make_cli_args(git_repo, pr_url=None, post_comment=True))
+    assert exc1.value.code == 2
+    assert json.loads(capsys.readouterr().out)['error']['code'] == 'invalid_argument'
+
+    with pytest.raises(SystemExit) as exc2:
+        cli.cmd_review(_make_cli_args(git_repo, pr_url='https://github.com/o/r/pull/5', dry_run=True))
+    assert exc2.value.code == 2
+    assert json.loads(capsys.readouterr().out)['error']['code'] == 'conflicting_flags'
+
+    with pytest.raises(SystemExit) as exc3:
+        cli.cmd_review(_make_cli_args(git_repo, pr_url='https://example.com/not-a-pr', post_comment=True))
+    assert exc3.value.code == 2
+    assert json.loads(capsys.readouterr().out)['error']['code'] == 'invalid_pr_url'
+
+
+def test_cli_post_comment_dry_run_standard_and_jury(tmp_path, isolated_config, monkeypatch, capsys):
+    import shutil
+    import app.sdk as sdk
+    import app.services.blind_jury_service as jury_mod
+    from app import cli
+
+    monkeypatch.setattr(cli, '_backend_executables', lambda: {'opencode': 'opencode', 'codex': 'codex'})
+    monkeypatch.setattr(shutil, 'which', lambda _cmd: '/bin/fake')
+    monkeypatch.setattr(cli, '_is_packaged_mode', lambda _root: True)
+    monkeypatch.setattr(cli, '_root_dir', lambda: '/')
+
+    class FakeEngine:
+        model = reasoning = None
+        _db = _engine = _worktrees = _artifacts = _contexts = _execution = object()
+        _last_excluded_files = ['dist/app.min.js']
+
+        def __init__(self, **_kwargs):
+            pass
+
+        def review(self, *_args, **_kwargs):
+            return ReviewReport(
+                task_id='task-pr-1',
+                verdict=ReviewVerdict.CONCERNS,
+                passed=False,
+                finding_count=1,
+                findings=[ReviewFinding(severity='high', path='api.py', line=12, summary='Missing auth check')],
+                summary='One high issue found.',
+                excluded_files=['dist/app.min.js'],
+            )
+
+        def create_task(self, *_args, **_kwargs):
+            return SimpleNamespace(id='task-jury-1')
+
+    class FakeJury:
+        def __init__(self, **_kwargs):
+            pass
+
+        def run_jury_sync(self, *_args, **_kwargs):
+            return {
+                'ok': True,
+                'verdict': 'concerns',
+                'passed': False,
+                'jurors': ['codex', 'opencode'],
+                'consensus_count': 1,
+                'findings': [
+                    {
+                        'severity': 'high',
+                        'path': 'api.py',
+                        'line': 12,
+                        'summary': 'Missing auth check',
+                        'attestations': [
+                            {'kind': 'independent_review', 'backend': 'codex'},
+                            {'kind': 'independent_review', 'backend': 'opencode'},
+                        ],
+                    }
+                ],
+                'summary': 'Unanimous finding.',
+            }
+
+    monkeypatch.setattr(sdk, 'ReviewEngine', FakeEngine)
+    monkeypatch.setattr(jury_mod, 'BlindJuryService', FakeJury)
+
+    pr_url = 'https://github.com/acme/widget/pull/42'
+    with pytest.raises(SystemExit) as exc_std:
+        cli.cmd_review(_make_cli_args(tmp_path, pr_url=pr_url, post_comment=True, dry_run=True, format='json'))
+    assert exc_std.value.code == 0
+    std_out, std_err = capsys.readouterr()
+    std_payload = json.loads(std_out)
+    assert std_payload['pr_comment']['dry_run'] is True
+    assert std_payload['pr_comment']['action'] == 'dry_run'
+    assert STICKY_MARKER in std_payload['pr_comment']['body']
+    assert '**Excluded files:** 1' in std_payload['pr_comment']['body']
+    assert 'Dry run: rendered sticky PR comment' in std_err
+
+    with pytest.raises(SystemExit) as exc_jury:
+        cli.cmd_review(_make_cli_args(tmp_path, pr_url=pr_url, jury=True, post_comment=True, dry_run=True, format='json'))
+    assert exc_jury.value.code == 0
+    jury_out, jury_err = capsys.readouterr()
+    jury_payload = json.loads(jury_out)
+    assert jury_payload['pr_comment']['dry_run'] is True
+    assert 'Blind Dual-Review Jury' in jury_payload['pr_comment']['body']
+    assert '2/2' in jury_payload['pr_comment']['body']
+    assert 'Dry run: rendered sticky PR comment' in jury_err
