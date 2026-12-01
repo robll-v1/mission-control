@@ -1657,6 +1657,27 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
     raw_repo = args.repo or user_cwd
     repo_path_obj = Path(raw_repo).expanduser()
     if getattr(args, 'list_presets', False):
+        if not repo_path_obj.exists():
+            _review_error(
+                f'Repository path does not exist: {repo_path_obj}',
+                code='repo_not_found',
+                output_format=output_format,
+                hints=['Pass an existing repository with --repo PATH, or run amc review from inside one.'],
+            )
+        if not repo_path_obj.is_dir():
+            _review_error(
+                f'Repository path is not a directory: {repo_path_obj}',
+                code='repo_not_a_directory',
+                output_format=output_format,
+                hints=['--repo must point to a directory containing the repository.'],
+            )
+        if output_format == 'sarif':
+            _review_error(
+                '--list-presets does not support --format sarif.',
+                code='unsupported_format',
+                output_format=output_format,
+                hints=['Use --format markdown (default) or --format json with --list-presets.'],
+            )
         from app.core.presets import load_presets
         presets = load_presets(str(repo_path_obj.resolve()))
         rows = [presets[name] for name in sorted(presets)]
@@ -1667,9 +1688,13 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
                 for item in rows
             ])
         else:
-            print('NAME           SOURCE   DESCRIPTION')
-            for item in rows:
-                print(f'{item.name:<14} {item.source:<8} {item.description}')
+            table_lines = ['NAME           SOURCE   DESCRIPTION']
+            table_lines.extend(f'{item.name:<14} {item.source:<8} {item.description}' for item in rows)
+            table_text = '\n'.join(table_lines) + '\n'
+            if _REVIEW_OUTPUT_PATH is not None:
+                _write_review_output(table_text, 'markdown')
+            else:
+                sys.stdout.write(table_text)
         return
     if args.rounds < 1:
         _review_error(
@@ -2045,6 +2070,9 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
                         )
                     if jury_res.get('error'):
                         print(f'{_SYM_WARN} Error: {jury_res["error"]}')
+                    if dry_run and pr_comment_result and pr_comment_result.get('body'):
+                        print('\n--- PR Comment Preview (dry-run) ---')
+                        print(pr_comment_result['body'])
                 if _REVIEW_OUTPUT_PATH is not None:
                     _write_review_output(buffer.getvalue(), 'markdown')
                 else:
@@ -2177,9 +2205,15 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
             buffer = StringIO()
             with redirect_stdout(buffer):
                 _print_review_markdown(report, verification=verification_result)
+                if dry_run and pr_comment_result and pr_comment_result.get('body'):
+                    print('\n--- PR Comment Preview (dry-run) ---')
+                    print(pr_comment_result['body'])
             _write_review_output(buffer.getvalue(), 'markdown')
         else:
             _print_review_markdown(report, verification=verification_result)
+            if dry_run and pr_comment_result and pr_comment_result.get('body'):
+                print('\n--- PR Comment Preview (dry-run) ---')
+                print(pr_comment_result['body'])
 
     if report.error is not None:
         _eprint(f'{_SYM_FAIL} Review failed: {report.error.get("message", "unknown error")}')

@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from app.core.config import load_repo_config
+from app.core.config import _load_yaml_file, load_global_config
 
 
 @dataclass(frozen=True)
@@ -34,27 +35,60 @@ def _paths(value: Any) -> tuple[str, ...] | None:
     return tuple(item.strip() for item in value)
 
 
-def load_presets(repo_path: str | None = None) -> dict[str, ReviewPreset]:
-    """Return built-ins plus safe prompt and path-only repo overrides."""
-    presets = dict(BUILTIN_PRESETS)
-    if not repo_path:
-        return presets
-    config = load_repo_config(repo_path)
-    review = config.get('review')
-    raw = review.get('presets') if isinstance(review, dict) else None
+def _merge_preset_entries(
+    presets: dict[str, ReviewPreset],
+    raw: Any,
+    *,
+    source: str,
+    allow_builtin_override: bool,
+) -> None:
     if not isinstance(raw, dict):
-        return presets
+        return
     for raw_name, entry in raw.items():
         if not isinstance(raw_name, str) or not isinstance(entry, dict):
             continue
         name = raw_name.strip().lower()
+        if not name or (not allow_builtin_override and name in BUILTIN_PRESETS):
+            continue
         description, focus = entry.get('description'), entry.get('focus')
         include_paths, exclude_paths = _paths(entry.get('include_paths')), _paths(entry.get('exclude_paths'))
-        if (not name or not isinstance(description, str) or not description.strip()
+        if (not isinstance(description, str) or not description.strip()
                 or not isinstance(focus, str) or not focus.strip()
                 or include_paths is None or exclude_paths is None):
             continue
-        presets[name] = ReviewPreset(name, description.strip(), focus.strip(), include_paths, exclude_paths, 'repo')
+        presets[name] = ReviewPreset(name, description.strip(), focus.strip(), include_paths, exclude_paths, source)
+
+
+def load_presets(repo_path: str | None = None) -> dict[str, ReviewPreset]:
+    """Return built-ins plus trusted global presets and non-builtin repo presets.
+
+    Untrusted repository `.amc.yaml` files cannot shadow built-in preset names
+    such as ``security`` or ``concurrency``.
+    """
+    presets = dict(BUILTIN_PRESETS)
+
+    global_cfg = load_global_config()
+    global_review = global_cfg.get('review') if isinstance(global_cfg, dict) else None
+    if isinstance(global_review, dict):
+        _merge_preset_entries(
+            presets,
+            global_review.get('presets'),
+            source='global',
+            allow_builtin_override=True,
+        )
+
+    if repo_path:
+        repo_cfg_path = Path(repo_path) / '.amc.yaml'
+        if repo_cfg_path.exists():
+            repo_cfg = _load_yaml_file(repo_cfg_path)
+            repo_review = repo_cfg.get('review') if isinstance(repo_cfg, dict) else None
+            if isinstance(repo_review, dict):
+                _merge_preset_entries(
+                    presets,
+                    repo_review.get('presets'),
+                    source='repo',
+                    allow_builtin_override=False,
+                )
     return presets
 
 

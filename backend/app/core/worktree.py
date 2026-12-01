@@ -12,6 +12,7 @@ from app.core.proc import run_git
 
 GITHUB_REMOTE_RE = re.compile(r'github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$')
 _CLEANUP_RETRY_DELAYS = (0.2, 0.5)
+_sleep = time.sleep
 
 
 class WorktreeManager:
@@ -132,7 +133,7 @@ class WorktreeManager:
             for delay in _CLEANUP_RETRY_DELAYS:
                 if result.returncode == 0 or not worktree_path.exists():
                     break
-                time.sleep(delay)
+                _sleep(delay)
                 result = self._run_git(
                     repo_path,
                     ['worktree', 'remove', '--force', str(worktree_path)],

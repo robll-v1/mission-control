@@ -77,13 +77,15 @@ Exposes 7 tools (`check_agents`, `start_review`, `wait_review`, `verify_findings
 # Review uncommitted local changes (+ optional 1-pass Cold Falsification on a 2nd CLI)
 uvx agent-mission-control review --backend codex --reasoning high --verify-with auto --format json --exit-code
 
-# Or run a Same-Snapshot Blind Dual-Review Jury (2 distinct CLIs in parallel + targeted falsification on 1/2 disagreements)
-uvx agent-mission-control review --jury --format json --exit-code
+# Or run a Same-Snapshot Blind Dual-Review Jury with a built-in preset (security, concurrency, api, performance, correctness)
+uvx agent-mission-control review --jury --preset security --format json --exit-code
 
-# Or export SARIF 2.1.0 atomically for GitHub Code Scanning / VS Code SARIF Viewer (supports --include/--exclude scoping)
+# Or export SARIF 2.1.0 atomically (supports --include/--exclude scoping) or post an idempotent sticky GitHub PR comment
 uvx agent-mission-control review --jury --exclude 'dist/**' --format sarif -o amc.sarif.json --exit-code
+uvx agent-mission-control review https://github.com/owner/repo/pull/123 --jury --post-comment --dry-run
 
-# Or launch the local Web Workbench (bundled React UI, no Node.js needed)
+# Or inspect local multi-round review analytics / launch the local Web Workbench (bundled React UI, no Node.js needed)
+uvx agent-mission-control stats --here
 uvx agent-mission-control start
 ```
 
@@ -91,8 +93,9 @@ Prefer a permanent local install?
 
 ```bash
 pipx install agent-mission-control   # or: pip install agent-mission-control
-amc review      # CLI review
-amc start       # Web workbench on 127.0.0.1 (stop with `amc stop`)
+amc review      # CLI review (--preset, --include/--exclude, --jury, --post-comment, --format sarif -o)
+amc stats       # Multi-round SQLite analytics (rounds, findings, falsification & 2/2 consensus rates)
+amc start       # Web workbench on 127.0.0.1 with Markdown & SARIF export (stop with `amc stop`)
 amc doctor      # Non-LLM static check of installed agent flags & reasoning levels
 ```
 

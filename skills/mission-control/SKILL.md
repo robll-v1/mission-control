@@ -3,7 +3,7 @@ name: mission-control
 description: "Run cross-agent local code review before git push using Mission Control (amc). Drives a second coding agent CLI already installed on this machine (Codex, Claude Code, OpenCode, or Copilot CLI) against an isolated snapshot of uncommitted local changes or a GitHub PR, returns structured file:line findings in JSON, and tracks findings across rounds (New, Persistent, Unverified, Likely fixed) without modifying the working tree or git index. Use when the user asks to cross-review local changes before pushing, get a second-opinion AI code review, verify whether previous review findings were actually fixed, or review a GitHub pull request locally."
 license: MIT
 metadata:
-  version: "0.4.0"
+  version: "0.5.0"
   author: robll-v1
 ---
 
@@ -36,7 +36,7 @@ Mission Control snapshots the exact working tree (staged, unstaged, and untracke
    - `--focus "<area>"` — e.g. `"security, concurrency, edge cases"`
    - `--pr <github-pr-url>` — review a GitHub pull request instead of local changes
 
-   Need to reduce false positives on high-stakes diffs? Run `amc review --verify-with auto` (or MCP `verify_findings`) to run a 1-pass Cold Falsification check against the same frozen snapshot with a second local CLI (`confirmed` / `disputed` / `uncertain`, never auto-dismissing findings), or run `amc review --jury` (or MCP `run_blind_jury`) when 2+ distinct CLIs are installed to execute a parallel Same-Snapshot Blind Dual-Review Jury with targeted falsification on 1/2 disagreements. Pass `--format sarif` to export SARIF 2.1.0 for GitHub Code Scanning or SARIF viewers.
+   Need to reduce false positives on high-stakes diffs? Run `amc review --verify-with auto` (or MCP `verify_findings`) to run a 1-pass Cold Falsification check against the same frozen snapshot with a second local CLI (`confirmed` / `disputed` / `uncertain`, never auto-dismissing findings), or run `amc review --jury` (or MCP `run_blind_jury`) when 2+ distinct CLIs are installed to execute a parallel Same-Snapshot Blind Dual-Review Jury with targeted falsification on 1/2 disagreements. Pass `--preset security|concurrency|api|performance|correctness` (or custom `.amc.yaml` presets via `--list-presets`) to focus the review, `--format sarif -o amc.sarif.json` to export SARIF 2.1.0, `--post-comment [--dry-run]` on GitHub PR URLs to upsert a sticky review comment, or `amc stats [--here] [--json]` to inspect multi-round analytics.
 
    The helper locates `amc` on `PATH` or falls back to `uvx --from agent-mission-control amc`, picks an installed reviewer CLI different from `--exclude`, and emits structured JSON to stdout.
 
