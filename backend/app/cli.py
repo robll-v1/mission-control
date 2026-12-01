@@ -2442,6 +2442,26 @@ def cmd_mcp(args: argparse.Namespace) -> None:
     serve()
 
 
+def cmd_stats(args: argparse.Namespace) -> None:
+    """Show persisted review analytics from the shared local database."""
+    from app.core.db import Database
+    from app.services.stats_service import compute_review_stats, render_stats_markdown
+
+    maybe_import_legacy_db()
+    db = Database(str(get_db_path()))
+    try:
+        repo_path = getattr(args, 'repo', None)
+        if getattr(args, 'here', False):
+            repo_path = '.'
+        stats = compute_review_stats(db, repo_path=repo_path)
+    finally:
+        db.close()
+    if getattr(args, 'json', False):
+        _print_json(stats)
+    else:
+        print(render_stats_markdown(stats), end='')
+
+
 # ── main ──────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -2513,6 +2533,12 @@ def main() -> None:
     # mcp subcommand
     sub.add_parser('mcp', help='Start MCP tool server (stdio)')
 
+    stats_p = sub.add_parser('stats', help='Show review statistics stored in the local database')
+    stats_scope = stats_p.add_mutually_exclusive_group()
+    stats_scope.add_argument('--repo', default=None, metavar='PATH', help='Limit statistics to this repository')
+    stats_scope.add_argument('--here', action='store_true', help='Limit statistics to the current repository')
+    stats_p.add_argument('--json', action='store_true', help='Emit machine-readable JSON only')
+
     args = parser.parse_args()
 
     commands = {
@@ -2523,6 +2549,7 @@ def main() -> None:
         'review': cmd_review,
         'doctor': cmd_doctor,
         'mcp': cmd_mcp,
+        'stats': cmd_stats,
     }
     commands[args.command](args)
 
