@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 from app.core.proc import run_git
+from app.core.path_filter import filter_review_paths, filter_unified_diff
 
 _SAFE_GIT_FLAGS = ('-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=', '--no-optional-locks')
 
@@ -22,6 +23,7 @@ class LocalReviewSource:
     head_sha: str = ''
     snapshot_sha: str = ''
     uncovered_submodules: list[str] = field(default_factory=list)
+    excluded_files: list[str] = field(default_factory=list)
 
 
 def detect_dirty_submodules(repo_path: str) -> list[str]:
@@ -244,6 +246,8 @@ def build_local_review_source(
     review_focus: str = '',
     context: dict | None = None,
     generated_paths: list[str] | None = None,
+    include_paths: list[str] | None = None,
+    exclude_paths: list[str] | None = None,
 ) -> LocalReviewSource:
     inside_repo = run_git(repo_path, ['rev-parse', '--is-inside-work-tree'], timeout=10)
     if inside_repo.returncode != 0 or inside_repo.stdout.strip() != 'true':
@@ -253,6 +257,10 @@ def build_local_review_source(
     head_sha, snapshot_sha, base_branch, changed_files, diff_text = capture_local_snapshot(
         repo_path, base_branch, generated_paths=generated_paths,
     )
+    changed_files, excluded_files = filter_review_paths(
+        changed_files, include_patterns=include_paths or (), exclude_patterns=exclude_paths or (),
+    )
+    diff_text = filter_unified_diff(diff_text, set(changed_files))
     uncovered_submodules = detect_dirty_submodules(repo_path)
     commits = get_commit_messages(repo_path, base_branch)
 
@@ -285,4 +293,5 @@ def build_local_review_source(
         head_sha=head_sha,
         snapshot_sha=snapshot_sha,
         uncovered_submodules=uncovered_submodules,
+        excluded_files=excluded_files,
     )

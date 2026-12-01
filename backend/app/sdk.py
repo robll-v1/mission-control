@@ -18,7 +18,8 @@ from typing import Iterator
 
 from app.adapters import get_adapter, AVAILABLE_BACKENDS
 from app.core.context_compiler import ContextCompiler
-from app.core.config import UNSET, _UnsetType, resolve_backend_config
+from app.core.config import UNSET, _UnsetType, load_repo_config, resolve_backend_config
+from app.core.path_filter import filter_review_paths
 from app.core.db import Database
 from app.core.execution import ExecutionService
 from app.core.finding_tracker import (
@@ -102,6 +103,7 @@ class ReviewReport:
     disposition: RoundDisposition | None = None
     continuation: ContinuationDecision | None = None
     uncovered_submodules: list[str] = field(default_factory=list)
+    excluded_files: list[str] = field(default_factory=list)
 
 
 class ReviewEngine:
@@ -239,12 +241,15 @@ class ReviewEngine:
         base: str | None = None,
         review_focus: str = '',
         context: dict | None = None,
+        include_paths: list[str] | None = None,
+        exclude_paths: list[str] | None = None,
     ) -> Task:
         """Create a review task.
 
         If pr_url is provided, uses PR mode (fetches from GitHub API).
         If pr_url is None, uses local-diff mode (compares against base branch).
         """
+        self._last_excluded_files: list[str] = []
         repo = Path(repo_path).resolve()
         if not repo.exists():
             raise ValueError(f'repo_path does not exist: {repo_path}')
@@ -253,17 +258,40 @@ class ReviewEngine:
         self.backend_name = str(resolved['backend'])
         self.model = resolved['model']
 
+        repo_excludes = ((load_repo_config(str(repo)).get('review') or {}).get('exclude_paths') or [])
+        if not isinstance(repo_excludes, (list, tuple)):
+            repo_excludes = []
+        effective_excludes = list(repo_excludes) + list(exclude_paths or [])
         if pr_url:
-            return self._create_pr_task(str(repo), pr_url, review_focus)
+            task = self._create_pr_task(str(repo), pr_url, review_focus, include_paths, effective_excludes)
         else:
-            return self._create_local_task(str(repo), base, review_focus, context)
+            task = self._create_local_task(str(repo), base, review_focus, context, include_paths, effective_excludes)
+        if include_paths or effective_excludes:
+            import json
 
-    def _create_pr_task(self, repo_path: str, pr_url: str, review_focus: str) -> Task:
+            self._artifacts.write_text(task.id, 'context/review_scope.json', json.dumps({
+                'include_paths': include_paths or [], 'exclude_paths': effective_excludes,
+            }))
+        return task
+
+    def _create_pr_task(self, repo_path: str, pr_url: str, review_focus: str, include_paths=None, exclude_paths=None) -> Task:
         """Create task from a GitHub PR URL."""
         if not is_github_pr_url(pr_url):
             raise ValueError(f'Invalid GitHub PR URL: {pr_url}')
 
         pull_request = fetch_pull_request(pr_url)
+        changed_files, self._last_excluded_files = filter_review_paths(
+            pull_request.changed_files, include_patterns=include_paths or (), exclude_patterns=exclude_paths or (),
+        )
+        if self._last_excluded_files:
+            from dataclasses import replace
+
+            allowed = set(changed_files)
+            pull_request = replace(
+                pull_request,
+                files=[item for item in pull_request.files if str(item.get('filename', '')).strip() in allowed],
+                review_comments=[item for item in pull_request.review_comments if not item.get('path') or item['path'] in allowed],
+            )
         title = pull_request.task_title
         description = pull_request.to_description(review_focus=review_focus)
         raw_pr = pull_request.raw_pr
@@ -285,7 +313,7 @@ class ReviewEngine:
             pr_head_ref=str(raw_pr.get('head', {}).get('ref') or '') or None,
             pr_head_sha=str(raw_pr.get('head', {}).get('sha') or '') or None,
             pr_base_ref=str(raw_pr.get('base', {}).get('ref') or '') or None,
-            review_paths=pull_request.changed_files,
+            review_paths=changed_files,
         )
 
         # Save PR artifacts
@@ -296,7 +324,8 @@ class ReviewEngine:
             kind='task.pull_request_ingested',
             payload={
                 'source_url': pr_url,
-                'changed_files': len(pull_request.changed_files),
+                'changed_files': len(changed_files),
+                'excluded_files': self._last_excluded_files,
             },
         )
         return task
@@ -307,6 +336,8 @@ class ReviewEngine:
         base: str | None,
         review_focus: str,
         context: dict | None,
+        include_paths=None,
+        exclude_paths=None,
     ) -> Task:
         """Create task from local git diff (no PR URL needed)."""
         local = build_local_review_source(
@@ -315,7 +346,10 @@ class ReviewEngine:
             review_focus=review_focus,
             context=context,
             generated_paths=self._generated_paths_for_repo(repo_path),
+            include_paths=include_paths,
+            exclude_paths=exclude_paths,
         )
+        self._last_excluded_files = local.excluded_files
 
         task = self._engine.create_task(
             title=local.title,
@@ -345,6 +379,7 @@ class ReviewEngine:
                 'changed_files': len(local.changed_files),
                 'uncovered_submodules': local.uncovered_submodules,
                 'diff_size_bytes': len(local.diff_text.encode('utf-8')),
+                'excluded_files': local.excluded_files,
             },
         )
         return task
@@ -502,6 +537,8 @@ class ReviewEngine:
         timeout_sec: float = 600,
         incremental: bool = True,
         continuation_policy: str = 'stop_on_aggregate_clear',
+        include_paths: list[str] | None = None,
+        exclude_paths: list[str] | None = None,
     ) -> ReviewReport:
         """One-shot review: freeze RoundPlan → execute → reconcile disposition → evaluate continuation."""
         start_time = time.time()
@@ -535,6 +572,8 @@ class ReviewEngine:
                 base=base,
                 review_focus=inferred_focus,
                 context=context,
+                include_paths=include_paths,
+                exclude_paths=exclude_paths,
             )
         except Exception as exc:
             return ReviewReport(
@@ -542,6 +581,7 @@ class ReviewEngine:
                 verdict=ReviewVerdict.FAILED,
                 passed=False,
                 error={'code': 'create_failed', 'message': str(exc), 'recoverable': False},
+                excluded_files=list(getattr(self, '_last_excluded_files', [])),
             )
 
         # Freeze immutable RoundPlan BEFORE dispatching any review round (breaks 1 <-> 5).
@@ -589,6 +629,7 @@ class ReviewEngine:
                     duration_sec=time.time() - start_time,
                     error={'code': 'timeout', 'message': f'Round {round_idx + 1} timed out after {timeout_sec}s', 'recoverable': True},
                     round_plan=round_plan,
+                    excluded_files=list(self._last_excluded_files),
                 )
             except Exception as exc:
                 return ReviewReport(
@@ -599,6 +640,7 @@ class ReviewEngine:
                     duration_sec=time.time() - start_time,
                     error={'code': 'execution_error', 'message': str(exc), 'recoverable': False},
                     round_plan=round_plan,
+                    excluded_files=list(self._last_excluded_files),
                 )
 
             # Separate raw round verdict -> reconciled disposition -> explicit continuation (breaks 4 <-> 6).
@@ -667,6 +709,7 @@ class ReviewEngine:
                 duration_sec=time.time() - start_time,
                 error={'code': 'no_result', 'message': 'Review completed but no result extracted', 'recoverable': True},
                 round_plan=round_plan,
+                excluded_files=list(self._last_excluded_files),
             )
 
         if disposition is None:
@@ -748,6 +791,7 @@ class ReviewEngine:
             disposition=disposition,
             continuation=continuation,
             uncovered_submodules=uncovered_submodules,
+            excluded_files=list(self._last_excluded_files),
         )
 
     # ------------------------------------------------------------------
