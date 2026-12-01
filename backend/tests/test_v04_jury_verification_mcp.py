@@ -488,5 +488,16 @@ def test_mcp_wait_review_surfaces_async_launch_error_and_pending_op_results(
         assert j_done['operation'] == 'blind_jury'
         assert j_done['ok'] is False
         assert 'Both jurors failed' in (j_done.get('error') or '')
+
+        # 4. Evicted op IDs (e.g. >256 completed ops) must not spin wait_review forever
+        mcp._pending_ops[task.id] = ('verification', 'ver_evicted_999')
+        after_evict = mcp.wait_review(task_id=task.id, wait_sec=0.05)
+        assert after_evict['done'] is True
+        assert task.id not in mcp._pending_ops
+
+        mcp._pending_ops[task.id] = ('blind_jury', 'jury_evicted_999')
+        after_evict_jury = mcp.wait_review(task_id=task.id, wait_sec=0.05)
+        assert after_evict_jury['done'] is True
+        assert task.id not in mcp._pending_ops
     finally:
         db.close()

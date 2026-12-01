@@ -205,31 +205,41 @@ def test_sse_polls_database_for_other_engine_events(monkeypatch, tmp_path):
     db_b = Database(str(tmp_path / 'sse.sqlite'))
     engine_a, engine_b = MissionEngine(db_a), MissionEngine(db_b)
     task = engine_a.create_task(title='sse', repo_path=str(tmp_path))
-    monkeypatch.setattr(routes_stream, 'CROSS_PROCESS_POLL_SEC', 0.01)
-    monkeypatch.setattr(routes_stream, 'HEARTBEAT_INTERVAL_SEC', 0.05)
+    monkeypatch.setattr(routes_stream, 'CROSS_PROCESS_POLL_SEC', 0.02)
+    monkeypatch.setattr(routes_stream, 'HEARTBEAT_INTERVAL_SEC', 0.1)
+
     class Request:
-        def __init__(self): self.n = 0
         async def is_disconnected(self):
-            self.n += 1
-            return self.n > 30
+            return False
+
     async def collect():
         resp = await routes_stream.stream_task(task.id, Request(), None, None, None, engine_a)
-        chunks = []
+        chunks: list[str] = []
+        received = asyncio.Event()
+
         async def publish():
-            await asyncio.sleep(.02)
+            await asyncio.sleep(0.03)
             engine_b.append_event(task_id=task.id, kind='from.other.process', payload={'ok': True})
-            await asyncio.sleep(.05)
-            engine_a.event_bus.close_all()
+            try:
+                await asyncio.wait_for(received.wait(), timeout=5.0)
+            finally:
+                engine_a.event_bus.close_all()
+
         pub = asyncio.create_task(publish())
         async for chunk in resp.body_iterator:
-            chunks.append(chunk if isinstance(chunk, str) else chunk.decode())
+            text = chunk if isinstance(chunk, str) else chunk.decode()
+            chunks.append(text)
+            if 'from.other.process' in text:
+                received.set()
         await pub
         return ''.join(chunks)
+
     try:
         data = asyncio.run(collect())
         assert 'from.other.process' in data
     finally:
-        db_a.close(); db_b.close()
+        db_a.close()
+        db_b.close()
 
 
 def test_standalone_save_findings_commits_immediately_across_connections(tmp_path):

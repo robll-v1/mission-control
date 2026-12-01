@@ -675,18 +675,27 @@ class McpReviewService:
                         if self._pending_ops.get(clean_id) == pending_op:
                             self._pending_ops.pop(clean_id, None)
                     return {**finished, 'done': True, 'operation': 'verification'}
-                latest = self.db.get_task(clean_id) or task
-                return {
-                    'ok': True,
-                    'done': False,
-                    'operation': 'verification',
-                    'verification_id': op_id,
-                    'task_id': clean_id,
-                    'status': latest.status.value,
-                    'stage': latest.current_stage,
-                    'next_step': f"Call wait_review(task_id='{clean_id}') again.",
-                }
-            if op_kind == 'blind_jury':
+                # If the completed record was evicted from bounded _by_id retention
+                # (and verification is no longer running), clear the stale pending op
+                # instead of spinning done=False forever.
+                if not self.verification.is_verifying(clean_id):
+                    with self._lock:
+                        if self._pending_ops.get(clean_id) == pending_op:
+                            self._pending_ops.pop(clean_id, None)
+                    pending_op = None
+                else:
+                    latest = self.db.get_task(clean_id) or task
+                    return {
+                        'ok': True,
+                        'done': False,
+                        'operation': 'verification',
+                        'verification_id': op_id,
+                        'task_id': clean_id,
+                        'status': latest.status.value,
+                        'stage': latest.current_stage,
+                        'next_step': f"Call wait_review(task_id='{clean_id}') again.",
+                    }
+            elif op_kind == 'blind_jury':
                 finished = self.blind_jury.wait(
                     clean_id,
                     timeout=float(clamped_wait),
@@ -697,17 +706,23 @@ class McpReviewService:
                         if self._pending_ops.get(clean_id) == pending_op:
                             self._pending_ops.pop(clean_id, None)
                     return {**finished, 'done': True, 'operation': 'blind_jury'}
-                latest = self.db.get_task(clean_id) or task
-                return {
-                    'ok': True,
-                    'done': False,
-                    'operation': 'blind_jury',
-                    'jury_id': op_id,
-                    'task_id': clean_id,
-                    'status': latest.status.value,
-                    'stage': latest.current_stage,
-                    'next_step': f"Call wait_review(task_id='{clean_id}') again.",
-                }
+                if not self.blind_jury.is_running(clean_id):
+                    with self._lock:
+                        if self._pending_ops.get(clean_id) == pending_op:
+                            self._pending_ops.pop(clean_id, None)
+                    pending_op = None
+                else:
+                    latest = self.db.get_task(clean_id) or task
+                    return {
+                        'ok': True,
+                        'done': False,
+                        'operation': 'blind_jury',
+                        'jury_id': op_id,
+                        'task_id': clean_id,
+                        'status': latest.status.value,
+                        'stage': latest.current_stage,
+                        'next_step': f"Call wait_review(task_id='{clean_id}') again.",
+                    }
 
         deadline = time.monotonic() + clamped_wait
         while self._is_round_still_running(clean_id, task):

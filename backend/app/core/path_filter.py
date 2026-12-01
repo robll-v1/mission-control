@@ -35,6 +35,28 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
             out.append('[^/]*')
         elif ch == '?':
             out.append('[^/]')
+        elif ch == '[':
+            end = i + 1
+            if end < len(pattern) and pattern[end] in ('!', '^'):
+                end += 1
+            if end < len(pattern) and pattern[end] == ']':
+                end += 1
+            while end < len(pattern) and pattern[end] != ']':
+                end += 1
+            if end >= len(pattern):
+                out.append(re.escape(ch))
+            else:
+                body = pattern[i + 1:end]
+                neg = ''
+                if body and body[0] in ('!', '^'):
+                    neg = '^'
+                    body = body[1:]
+                # Escape backslashes and keep negated single-segment classes from matching '/'
+                body = body.replace('\\', r'\\')
+                if neg == '^' and '/' not in body:
+                    body = f'{body}/'
+                out.append(f'[{neg}{body}]')
+                i = end
         else:
             out.append(re.escape(ch))
         i += 1
