@@ -176,6 +176,8 @@ class ContextCompiler:
                 'file_patches': review_context.get('file_patches', []),
                 'review_count': review_context.get('review_count', 0),
                 'comment_count': review_context.get('comment_count', 0),
+                'files_truncated': review_context.get('files_truncated', False),
+                'total_changed_files': review_context.get('total_changed_files'),
             },
             'repo': {
                 'path': task.repo_path,
@@ -391,6 +393,8 @@ class ContextCompiler:
             ) + (
                 len(payload.get('review_comments', [])) if isinstance(payload.get('review_comments', []), list) else 0
             ),
+            'files_truncated': bool(payload.get('files_truncated')),
+            'total_changed_files': payload.get('total_changed_files'),
         }
 
     def _local_diff_context(self, task: Task, *, max_patch_chars: int = 12000) -> dict[str, Any]:
@@ -908,6 +912,15 @@ class ContextCompiler:
                 'The following git submodules contain uncommitted changes in the local working tree that are NOT included in the parent snapshot commit or diff:',
                 *(f'- `{sub}` (uncommitted submodule changes excluded from review snapshot)' for sub in uncovered_submodules),
                 'Do not assume these submodules are clean or already reviewed.',
+            ])
+        if review.get('files_truncated'):
+            total = review.get('total_changed_files')
+            count = len(review.get('file_patches', []))
+            lines.extend([
+                '',
+                '## Coverage Warning (Pull Request Files)',
+                f'Only {count} changed files are available in this context{f" out of {total}" if total is not None else ""}; the file list is incomplete.',
+                'Treat review coverage as partial.',
             ])
         lines.extend([
             f'- PR Number: #{review.get("pr_number") or "?"}',

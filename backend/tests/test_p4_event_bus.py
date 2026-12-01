@@ -103,7 +103,9 @@ def test_concurrent_append_event_produces_strictly_contiguous_unique_seqs(tmp_pa
     for t in threads:
         t.start()
     for t in threads:
-        t.join(timeout=15)
+        t.join(timeout=60)
+
+    assert not any(t.is_alive() for t in threads)
 
     try:
         assert not errors, errors

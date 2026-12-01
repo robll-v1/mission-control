@@ -139,6 +139,22 @@ class Database:
         with self._lock:
             yield
 
+    @contextmanager
+    def immediate_transaction(self):
+        """Hold a write transaction across a short read-modify-write operation."""
+        with self._lock:
+            outer = self.conn.in_transaction
+            if not outer:
+                self.conn.execute('BEGIN IMMEDIATE')
+            try:
+                yield
+                if not outer:
+                    self.conn.commit()
+            except BaseException:
+                if not outer:
+                    self.conn.rollback()
+                raise
+
     def schema_version(self) -> int:
         with self._lock:
             row = self.conn.execute('PRAGMA user_version').fetchone()
@@ -669,6 +685,7 @@ class Database:
               updated_at = excluded.updated_at
         '''
         with self._lock:
+            outer_tx = self.conn.in_transaction
             self.conn.execute('SAVEPOINT amc_save_findings')
             try:
                 for item in items:
@@ -685,7 +702,8 @@ class Database:
                             (target_task, int(synced_round)),
                         )
                 self.conn.execute('RELEASE SAVEPOINT amc_save_findings')
-                self.conn.commit()
+                if not outer_tx:
+                    self.conn.commit()
             except Exception:
                 try:
                     self.conn.execute('ROLLBACK TO SAVEPOINT amc_save_findings')

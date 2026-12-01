@@ -24,6 +24,8 @@ class GitHubPullRequestPayload:
     review_comments: list[dict[str, Any]]
     reviews: list[dict[str, Any]]
     files: list[dict[str, Any]]
+    files_truncated: bool = False
+    total_changed_files: int | None = None
 
     @property
     def task_title(self) -> str:
@@ -102,8 +104,8 @@ class GitHubPullRequestPayload:
                 lines.append('')
         return '\n'.join(lines).strip()
 
-    def to_json(self) -> str:
-        payload = {
+    def to_dict(self) -> dict[str, Any]:
+        return {
             'owner': self.owner,
             'repo': self.repo,
             'pr_number': self.pr_number,
@@ -113,15 +115,19 @@ class GitHubPullRequestPayload:
             'issue_comments': self.issue_comments,
             'review_comments': self.review_comments,
             'files': self.files,
+            'files_truncated': self.files_truncated,
+            'total_changed_files': self.total_changed_files,
         }
-        return json.dumps(payload, indent=2, ensure_ascii=False)
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
 
 
 def is_github_pr_url(value: str) -> bool:
     return bool(PULL_REQUEST_URL_RE.match((value or '').strip()))
 
 
-def fetch_pull_request(pr_url: str, *, token: str | None = None, max_items: int = 20, max_files: int = 100) -> GitHubPullRequestPayload:
+def fetch_pull_request(pr_url: str, *, token: str | None = None, max_items: int = 20, max_files: int = 3000) -> GitHubPullRequestPayload:
     match = PULL_REQUEST_URL_RE.match(pr_url.strip())
     if not match:
         raise ValueError('unsupported GitHub pull request URL')
@@ -137,7 +143,16 @@ def fetch_pull_request(pr_url: str, *, token: str | None = None, max_items: int 
     issue_comments = _get_json_list(issue_comments_api, token=auth_token, limit=max_items)
     reviews = _get_json_list(reviews_api, token=auth_token, limit=max_items)
     review_comments = _get_json_list(review_comments_api, token=auth_token, limit=max_items)
-    files = _get_json_list(files_api, token=auth_token, limit=max_files)
+    files, has_more = _get_json_list(files_api, token=auth_token, limit=max_files, return_truncated=True)
+    total_changed_files = pull_request.get('changed_files')
+    try:
+        total_changed_files = int(total_changed_files) if total_changed_files is not None else None
+    except (TypeError, ValueError):
+        total_changed_files = None
+    files_truncated = bool(
+        (total_changed_files is not None and len(files) < total_changed_files)
+        or has_more
+    )
     return GitHubPullRequestPayload(
         owner=owner,
         repo=repo,
@@ -148,6 +163,8 @@ def fetch_pull_request(pr_url: str, *, token: str | None = None, max_items: int 
         review_comments=review_comments,
         reviews=reviews,
         files=files,
+        files_truncated=files_truncated,
+        total_changed_files=total_changed_files,
     )
 
 
@@ -163,20 +180,71 @@ def _get_json(url: str, *, token: str = '') -> dict[str, Any]:
         raise RuntimeError(f'GitHub API request failed: {exc.reason}') from exc
 
 
-def _get_json_list(url: str, *, token: str = '', limit: int = 20) -> list[dict[str, Any]]:
-    request = urllib.request.Request(_with_per_page(url, limit), headers=_headers(token))
-    try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            data = json.loads(response.read().decode())
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode(errors='ignore')
-        raise RuntimeError(f'GitHub list request failed ({exc.code}): {body[:300]}') from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f'GitHub list request failed: {exc.reason}') from exc
-    if not isinstance(data, list):
-        return []
-    items = [item for item in data if isinstance(item, dict)]
-    return items[:limit] if limit > 0 else items
+def _get_json_list(url: str, *, token: str = '', limit: int = 20, return_truncated: bool = False):
+    items: list[dict[str, Any]] = []
+    page = 1
+    origin = urllib.parse.urlparse(url)
+    paginated_url = _with_per_page(url, limit)
+    next_url = paginated_url
+    has_more = False
+    max_pages = 50
+    pages_fetched = 0
+    while next_url and pages_fetched < max_pages and (limit <= 0 or len(items) < limit):
+        pages_fetched += 1
+        parsed = urllib.parse.urlparse(next_url)
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        try:
+            current_page = int(query.get('page', [page])[0])
+        except (TypeError, ValueError):
+            current_page = page
+        if 'page' not in query:
+            query['page'] = [str(current_page)]
+            page_url = parsed._replace(query=urllib.parse.urlencode(query, doseq=True)).geturl()
+        else:
+            page_url = next_url
+        request = urllib.request.Request(page_url, headers=_headers(token))
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                data = json.loads(response.read().decode())
+                link = response.headers.get('Link', '')
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode(errors='ignore')
+            raise RuntimeError(f'GitHub list request failed ({exc.code}): {body[:300]}') from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f'GitHub list request failed: {exc.reason}') from exc
+        if not isinstance(data, list):
+            break
+        page_items = [item for item in data if isinstance(item, dict)]
+        if not page_items:
+            has_more = False
+            break
+        remaining = limit - len(items) if limit > 0 else len(page_items)
+        page_was_truncated = limit > 0 and len(page_items) > remaining
+        items.extend(page_items)
+        next_match = re.search(r'<([^>]+)>;\s*rel=["\']next["\']', link)
+        if next_match:
+            candidate_next = next_match.group(1)
+            cand_parsed = urllib.parse.urlparse(candidate_next)
+            # Never forward auth tokens to a different host or non-HTTPS scheme via Link header
+            if cand_parsed.scheme == origin.scheme and cand_parsed.netloc == origin.netloc:
+                next_url = candidate_next
+                next_query = urllib.parse.parse_qs(cand_parsed.query)
+                if 'page' in next_query:
+                    try:
+                        page = int(next_query['page'][0])
+                    except (TypeError, ValueError):
+                        page = current_page + 1
+            else:
+                next_url = ''
+        elif len(page_items) >= 100:
+            page = current_page + 1
+            next_url = paginated_url
+        else:
+            next_url = ''
+        has_more = page_was_truncated or bool(next_url)
+    if limit > 0 and len(items) > limit:
+        items = items[:limit]
+    return (items, has_more) if return_truncated else items
 
 
 def _with_per_page(url: str, limit: int) -> str:

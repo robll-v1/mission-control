@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -10,6 +11,7 @@ from app.core.mission_engine import MissionEngine
 from app.core.models import Event
 
 HEARTBEAT_INTERVAL_SEC = 15.0
+CROSS_PROCESS_POLL_SEC = 1.5
 
 
 def get_engine() -> MissionEngine:
@@ -69,6 +71,7 @@ async def stream_task(
         # so disconnecting before iteration starts never leaks a subscriber, and
         # boundary-window events are still captured and deduplicated by `seq`.
         loop = asyncio.get_running_loop()
+        last_keepalive = time.monotonic()
         sub = mission.event_bus.subscribe(task_id, loop=loop)
         try:
             backlog = await asyncio.to_thread(
@@ -79,17 +82,33 @@ async def stream_task(
                     continue
                 yield _format_sse_event(ev)
                 last_sent_seq = ev.seq
+                last_keepalive = time.monotonic()
 
             while True:
                 if await request.is_disconnected():
                     break
 
                 try:
-                    kind, event = await asyncio.wait_for(sub.wait_next(), timeout=HEARTBEAT_INTERVAL_SEC)
+                    timeout = min(CROSS_PROCESS_POLL_SEC, HEARTBEAT_INTERVAL_SEC)
+                    kind, event = await asyncio.wait_for(sub.wait_next(), timeout=timeout)
                 except asyncio.TimeoutError:
                     if await request.is_disconnected():
                         break
-                    yield ': keepalive\n\n'
+                    catchup = await asyncio.to_thread(
+                        mission.db.list_events_after, task_id, after_seq=last_sent_seq
+                    )
+                    sent = False
+                    for ev in catchup:
+                        if ev.seq <= last_sent_seq:
+                            continue
+                        yield _format_sse_event(ev)
+                        last_sent_seq = ev.seq
+                        last_keepalive = time.monotonic()
+                        sent = True
+                    now = time.monotonic()
+                    if not sent and now - last_keepalive >= HEARTBEAT_INTERVAL_SEC:
+                        yield ': keepalive\n\n'
+                        last_keepalive = now
                     continue
 
                 if kind == 'shutdown':
@@ -104,6 +123,7 @@ async def stream_task(
                             continue
                         yield _format_sse_event(ev)
                         last_sent_seq = ev.seq
+                        last_keepalive = time.monotonic()
                     continue
 
                 assert event is not None
@@ -119,10 +139,12 @@ async def stream_task(
                             continue
                         yield _format_sse_event(ev)
                         last_sent_seq = ev.seq
+                        last_keepalive = time.monotonic()
                     continue
 
                 yield _format_sse_event(event)
                 last_sent_seq = event.seq
+                last_keepalive = time.monotonic()
         finally:
             mission.event_bus.unsubscribe(sub)
 
