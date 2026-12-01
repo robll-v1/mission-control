@@ -73,7 +73,7 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
   const [defaultAgent, setDefaultAgent] = useState('')
   const [draftByAgent, setDraftByAgent] = useState<Record<string, { model: string; reasoning: string }>>({})
   const [loading, setLoading] = useState(true)
-  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState(false)
   const [saving, setSaving] = useState(false)
   const [checkingAgent, setCheckingAgent] = useState<string | null>(null)
   const [checkResults, setCheckResults] = useState<Record<string, CheckAgentResponse>>({})
@@ -82,14 +82,14 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
 
   const loadAll = useCallback(async () => {
     setLoading(true)
-    setLoadError(null)
+    setLoadError(false)
     try {
       const [detectRes, currentRes] = await Promise.all([
         fetch('/api/config/detect'),
         fetch('/api/config/current'),
       ])
       if (!detectRes.ok || !currentRes.ok) {
-        setLoadError(t.settings.loadFailed)
+        setLoadError(true)
         return
       }
       const detectData = (await detectRes.json()) as { backends: BackendCapability[] }
@@ -106,11 +106,11 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
       }
       setDraftByAgent(nextDraft)
     } catch {
-      setLoadError(t.settings.loadFailed)
+      setLoadError(true)
     } finally {
       setLoading(false)
     }
-  }, [t.settings.loadFailed])
+  }, [])
 
   useEffect(() => {
     void loadAll()
@@ -351,7 +351,7 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
               {loadError ? (
                 <div role="alert" className="wb-alert wb-alert-error">
                   <WarningIcon size={15} />
-                  <span>{loadError}</span>
+                  <span>{t.settings.loadFailed}</span>
                 </div>
               ) : loading ? (
                 <div className="wb-card wb-muted-card">{t.settings.detecting}</div>

@@ -233,22 +233,35 @@ export function createRunDraft(
     latestRound?.settings?.language ?? latestRound?.language ?? task?.language ?? 'en',
   )
 
+  const modelSource = latestRound?.settings?.sources?.model
+  const reasoningSource = latestRound?.settings?.sources?.reasoning
   const switchedFromTask = Boolean(latestRound && task && agent && agent !== task.backend)
   const expectedModel = !switchedFromTask && task?.model ? task.model : baselineModel
   const expectedReasoning = !switchedFromTask && task?.reasoning ? task.reasoning : baselineReasoning
-  const hasModelBaseline = Boolean(saved !== null || effectiveMatchesAgent || (!switchedFromTask && task?.model))
+  const savedHasAgent = Boolean(
+    saved &&
+      (saved.backend === agent ||
+        Boolean(saved.per_backend && Object.prototype.hasOwnProperty.call(saved.per_backend, agent))),
+  )
+  const hasModelBaseline = Boolean(
+    (modelSource === 'repo' ? effectiveMatchesAgent : savedHasAgent || effectiveMatchesAgent) ||
+      (!switchedFromTask && task?.model),
+  )
   const hasReasoningBaseline = Boolean(
-    saved !== null || effectiveMatchesAgent || (!switchedFromTask && task?.reasoning),
+    (reasoningSource === 'repo' ? effectiveMatchesAgent : savedHasAgent || effectiveMatchesAgent) ||
+      (!switchedFromTask && task?.reasoning),
   )
 
   const roundOverrodeModel = Boolean(
     latestRound &&
-      (latestRound.settings?.sources?.model === 'round' ||
+      (modelSource === 'round' ||
+        modelSource === 'explicit' ||
         (hasModelBaseline && model !== expectedModel)),
   )
   const roundOverrodeReasoning = Boolean(
     latestRound &&
-      (latestRound.settings?.sources?.reasoning === 'round' ||
+      (reasoningSource === 'round' ||
+        reasoningSource === 'explicit' ||
         (hasReasoningBaseline && reasoning !== expectedReasoning)),
   )
 
