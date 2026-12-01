@@ -176,6 +176,17 @@ def load_repo_config(repo_path: str) -> dict[str, Any]:
     if config_path.exists():
         project_cfg = _load_yaml_file(config_path)
         if project_cfg:
+            # Repository config is untrusted. It may select a model, but must
+            # never control the Direct API destination or credentials.
+            backend = project_cfg.get('backend')
+            direct_api = backend.get('direct_api') if isinstance(backend, dict) else None
+            if isinstance(direct_api, dict):
+                direct_api = {
+                    key: value for key, value in direct_api.items()
+                    if key not in {'base_url', 'api_key', 'api_key_env', 'headers', 'wire_api'}
+                }
+                project_cfg = copy.deepcopy(project_cfg)
+                project_cfg['backend']['direct_api'] = direct_api
             merged = _deep_merge(merged, _without_unset_backend_values(project_cfg))
 
     return merged
