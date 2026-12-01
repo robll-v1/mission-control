@@ -592,3 +592,77 @@ def error_to_sarif(
             }
         ],
     )
+
+
+def task_to_sarif(task: Any, tracked_findings: list[Any], *, tool_version: str | None = None) -> dict[str, Any]:
+    """Convert persisted task state and cross-round findings to SARIF 2.1.0."""
+    latest = _get_field(task, 'latest_review_result')
+    verdict_raw = _get_field(latest, 'verdict', 'inconclusive')
+    verdict = str(getattr(verdict_raw, 'value', verdict_raw))
+    summary = str(_get_field(latest, 'summary', '') or '')
+    uncovered = list(_get_field(task, 'uncovered_submodules', None) or [])
+    repo_root = _get_field(task, 'repo_path')
+    rules: dict[str, dict[str, Any]] = {}
+    results: list[dict[str, Any]] = []
+
+    for finding in tracked_findings:
+        severity = _normalize_severity(_get_field(finding, 'severity', 'medium'))
+        level = _sarif_level(severity)
+        raw_category = str(_get_field(finding, 'category', '') or '')
+        rule_category = _normalize_category(raw_category or 'general')
+        rule_id = _register_rule(rules, category=rule_category, level=level)
+        title = str(_get_field(finding, 'title', '') or '')
+        detail = str(_get_field(finding, 'detail', '') or '')
+        status_raw = _get_field(finding, 'status', 'new')
+        status = str(getattr(status_raw, 'value', status_raw))
+        attestations = list(_get_field(finding, 'attestations', None) or [])
+        att_props, tags = _extract_attestation_fields(attestations, juror_count=2)
+        raw_path = _get_field(finding, 'path')
+        fp = str(_get_field(finding, 'fingerprint', '') or '') or compute_fingerprint(
+            str(raw_path or ''),
+            raw_category,
+            title,
+        )
+        props: dict[str, Any] = {
+            'severity': severity,
+            'category': raw_category or 'general',
+            'status': status,
+            **att_props,
+        }
+        entry: dict[str, Any] = {
+            'ruleId': rule_id,
+            'level': level,
+            'message': {'text': _build_message_text(title, detail, provenance_tags=tags)},
+            'partialFingerprints': {'amcFingerprint/v1': fp},
+            'properties': props,
+        }
+        user_status_raw = _get_field(finding, 'user_status')
+        user_status = str(getattr(user_status_raw, 'value', user_status_raw) or '')
+        if user_status in {'dismissed', 'resolved'}:
+            justification = (
+                'Resolved by reviewer in Mission Control'
+                if user_status == 'resolved'
+                else 'Dismissed by reviewer in Mission Control'
+            )
+            entry['suppressions'] = [{
+                'kind': 'external',
+                'status': 'accepted',
+                'justification': justification,
+            }]
+        locations = _build_location(raw_path, _get_field(finding, 'line'), repo_root=repo_root)
+        if locations:
+            entry['locations'] = locations
+        results.append(entry)
+
+    run_props: dict[str, Any] = {'taskId': str(_get_field(task, 'id', '') or ''), 'verdict': verdict, 'summary': summary}
+    if uncovered:
+        run_props['uncoveredSubmodules'] = uncovered
+    return _sarif_envelope(
+        tool_version=tool_version,
+        rules=rules,
+        results=results,
+        execution_successful=verdict != 'failed',
+        invocation_properties={**run_props, 'mode': 'task_export'},
+        run_properties=run_props,
+        tool_config_notifications=_uncovered_submodules_notifications(uncovered),
+    )
