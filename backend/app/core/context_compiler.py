@@ -128,8 +128,12 @@ class ContextCompiler:
         target_root = Path(worktree_path or task.repo_path)
         repo_cfg = load_repo_config(task.repo_path)
         context_cfg = repo_cfg.get('context', {}) if isinstance(repo_cfg, dict) else {}
+        try:
+            max_patch_chars = max(1000, int(context_cfg.get('max_patch_chars_per_file', 12000) or 12000))
+        except (TypeError, ValueError):
+            max_patch_chars = 12000
         keywords = self._keywords(task.title, task.description, task.review_paths)
-        review_context = self._review_context(task)
+        review_context = self._review_context(task, max_patch_chars=max_patch_chars)
         budget = self._context_budget(
             context_cfg=context_cfg,
             review_paths=task.review_paths,
@@ -142,7 +146,7 @@ class ContextCompiler:
                 repo_root=target_root,
                 file_patches=review_context.get('file_patches', []),
                 file_limit=max(0, int(context_cfg.get('hunk_snippet_file_limit', 3) or 3)),
-                hunks_per_file=max(0, int(context_cfg.get('hunk_snippet_hunks_per_file', 1) or 1)),
+                hunks_per_file=max(0, int(context_cfg.get('hunk_snippet_hunks_per_file', 3) or 3)),
                 context_lines=max(0, int(context_cfg.get('hunk_snippet_context_lines', 8) or 8)),
             )
         candidate_files = self._candidate_files(target_root, keywords, task.review_paths, budget['candidate_files_limit'])
@@ -347,12 +351,12 @@ class ContextCompiler:
                 files.append(item)
         return files
 
-    def _review_context(self, task: Task) -> dict[str, Any]:
+    def _review_context(self, task: Task, *, max_patch_chars: int = 12000) -> dict[str, Any]:
         if task.source_type == 'local_diff':
-            return self._local_diff_context(task)
-        return self._pull_request_context(task.id)
+            return self._local_diff_context(task, max_patch_chars=max_patch_chars)
+        return self._pull_request_context(task.id, max_patch_chars=max_patch_chars)
 
-    def _pull_request_context(self, task_id: str) -> dict[str, Any]:
+    def _pull_request_context(self, task_id: str, *, max_patch_chars: int = 12000) -> dict[str, Any]:
         path = self.artifacts.task_dir(task_id) / 'context' / 'pull_request.json'
         if not path.exists():
             return {'file_patches': [], 'review_count': 0, 'comment_count': 0}
@@ -366,12 +370,18 @@ class ContextCompiler:
         for item in files:
             if not isinstance(item, dict):
                 continue
+            raw_patch = str(item.get('patch', '') or '').strip()
+            raw_hunks = self._parse_patch_hunks(raw_patch)
+            truncated_patch = self._truncate_patch(raw_patch, limit=max_patch_chars)
             patches.append({
                 'path': str(item.get('filename', '')).strip(),
                 'status': str(item.get('status', '')).strip(),
                 'additions': int(item.get('additions', 0) or 0),
                 'deletions': int(item.get('deletions', 0) or 0),
-                'patch': self._truncate_patch(str(item.get('patch', '') or '').strip()),
+                'patch': truncated_patch,
+                'truncated': len(raw_patch) > max_patch_chars,
+                'total_chars': len(raw_patch),
+                'hunks': raw_hunks,
             })
         return {
             'file_patches': [item for item in patches if item.get('path')],
@@ -383,7 +393,7 @@ class ContextCompiler:
             ),
         }
 
-    def _local_diff_context(self, task: Task) -> dict[str, Any]:
+    def _local_diff_context(self, task: Task, *, max_patch_chars: int = 12000) -> dict[str, Any]:
         path = self.artifacts.task_dir(task.id) / 'context' / 'local_diff.patch'
         if not path.exists():
             return {'file_patches': [], 'review_count': 0, 'comment_count': 0}
@@ -392,7 +402,7 @@ class ContextCompiler:
         except Exception:
             return {'file_patches': [], 'review_count': 0, 'comment_count': 0}
         return {
-            'file_patches': self._parse_unified_diff(diff_text, task.review_paths),
+            'file_patches': self._parse_unified_diff(diff_text, task.review_paths, max_patch_chars=max_patch_chars),
             'review_count': 0,
             'comment_count': 0,
         }
@@ -463,7 +473,12 @@ class ContextCompiler:
         return budget
 
     @staticmethod
-    def _parse_unified_diff(diff_text: str, review_paths: list[str]) -> list[dict[str, Any]]:
+    def _parse_unified_diff(
+        diff_text: str,
+        review_paths: list[str],
+        *,
+        max_patch_chars: int = 12000,
+    ) -> list[dict[str, Any]]:
         patches: list[dict[str, Any]] = []
         # Git diffs always emit POSIX-style paths even on Windows; normalize the
         # caller-supplied filter so backslash paths still match.
@@ -478,12 +493,17 @@ class ContextCompiler:
         def flush() -> None:
             nonlocal current_lines, current_path, current_status, old_path, additions, deletions
             if current_path and (not allowed_paths or current_path in allowed_paths):
+                raw_patch = '\n'.join(current_lines).strip()
+                raw_hunks = ContextCompiler._parse_patch_hunks(raw_patch)
                 patches.append({
                     'path': current_path,
                     'status': current_status,
                     'additions': additions,
                     'deletions': deletions,
-                    'patch': ContextCompiler._truncate_patch('\n'.join(current_lines).strip()),
+                    'patch': ContextCompiler._truncate_patch(raw_patch, limit=max_patch_chars),
+                    'truncated': len(raw_patch) > max_patch_chars,
+                    'total_chars': len(raw_patch),
+                    'hunks': raw_hunks,
                 })
             current_lines = []
             current_path = None
@@ -559,7 +579,9 @@ class ContextCompiler:
                 content_lines = file_path.read_text(encoding='utf-8', errors='replace').splitlines()
             except Exception:
                 continue
-            hunks = ContextCompiler._parse_patch_hunks(str(item.get('patch') or ''))
+            hunks = item.get('hunks')
+            if not isinstance(hunks, list) or not hunks:
+                hunks = ContextCompiler._parse_patch_hunks(str(item.get('patch') or ''))
             if not hunks:
                 continue
             file_snippet_count = 0
@@ -603,10 +625,23 @@ class ContextCompiler:
         return hunks
 
     @staticmethod
-    def _truncate_patch(patch: str, limit: int = 1800) -> str:
+    def _truncate_patch(patch: str, limit: int = 12000) -> str:
         if len(patch) <= limit:
             return patch
-        return patch[:limit].rstrip() + '\n... [truncated]'
+        cut = patch.rfind('\n', 0, limit)
+        head = patch[:cut].rstrip() if cut > 0 else patch[:limit].rstrip()
+        all_hunks = ContextCompiler._parse_patch_hunks(patch)
+        kept_hunks = ContextCompiler._parse_patch_hunks(head)
+        omitted_hunks = all_hunks[len(kept_hunks):]
+        hunk_note = ''
+        if omitted_hunks:
+            lines_list = ', '.join(f'+{h["new_start"]}' for h in omitted_hunks[:10])
+            more = f' (+{len(omitted_hunks) - 10} more)' if len(omitted_hunks) > 10 else ''
+            hunk_note = f'; omitted hunks at lines: {lines_list}{more}'
+        return (
+            head
+            + f'\n... [truncated: showing {len(head)} of {len(patch)} chars{hunk_note} — inspect full file in worktree]'
+        )
 
     @staticmethod
     def _top_level_entries(repo_root: Path) -> list[str]:

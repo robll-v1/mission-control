@@ -115,19 +115,22 @@ class ModelFilter:
         if len(models) <= max_models:
             return models
 
-        # Step 1: Exclude test/deprecated models
+        # Step 1: Exclude test/deprecated models (match against leaf model ID
+        # after any `<provider>/` namespace so provider names do not break regexes).
         filtered = []
         for model in models:
-            model_lower = model.lower()
-            if not any(re.search(pattern, model_lower) for pattern in ModelFilter.EXCLUDE_PATTERNS):
+            model_leaf = model.rsplit('/', 1)[-1].lower()
+            if not any(re.search(pattern, model_leaf) for pattern in ModelFilter.EXCLUDE_PATTERNS):
                 filtered.append(model)
 
-        # Step 2: Prioritize popular families
+        # Step 2: Prioritize popular families (match against leaf model ID so
+        # namespaced IDs like `openai/gpt-6` rank alongside `gpt-6`).
         priority = []
         remaining = []
 
         for model in filtered:
-            if any(re.match(pattern, model, re.IGNORECASE) for pattern in ModelFilter.PRIORITY_PATTERNS):
+            model_leaf = model.rsplit('/', 1)[-1]
+            if any(re.match(pattern, model_leaf, re.IGNORECASE) for pattern in ModelFilter.PRIORITY_PATTERNS):
                 priority.append(model)
             else:
                 remaining.append(model)
@@ -280,15 +283,22 @@ class BackendDetector:
         # every public model, not what this account may use.
         catalog, catalog_note = BackendDetector._probe_opencode_catalog_cache()
         if catalog:
-            if len(catalog) > 100:
+            total_catalog = len(catalog)
+            if total_catalog > 100:
                 catalog = ModelFilter.filter_models(catalog, max_models=50)
+                cache_note = (
+                    f'Showing top {len(catalog)} of {total_catalog} models from local models-dev catalog cache; '
+                    'account permissions and per-model call availability are not verified.'
+                )
+            else:
+                cache_note = (
+                    'List from the local models-dev catalog cache; account '
+                    'permissions and per-model call availability are not verified.'
+                )
             return BackendInfo(
                 'opencode', 'opencode', version, catalog,
                 models_source=BackendInfo.SOURCE_CATALOG_CACHE,
-                models_note=(
-                    'List from the local models-dev catalog cache; account '
-                    'permissions and per-model call availability are not verified.'
-                ),
+                models_note=cache_note,
                 reasoning_supported=False,
                 reasoning_source=BackendInfo.REASONING_SOURCE_CONFIG,
                 reasoning_note=opencode_reasoning_note,
