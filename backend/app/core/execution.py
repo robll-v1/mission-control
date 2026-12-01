@@ -37,7 +37,7 @@ from app.core.proc import (
 from app.core.review_policy import prepare_static_review_env
 from app.core.worktree import WorktreeManager
 from app.services.artifact_store import ArtifactStore
-from app.services.local_review_service import capture_local_snapshot
+from app.services.local_review_service import capture_local_snapshot, detect_dirty_submodules
 from app.services.review_result_service import ReviewResultService
 
 logger = logging.getLogger(__name__)
@@ -1172,6 +1172,7 @@ class ExecutionService:
         head_sha, snapshot_sha, base, changed_files, patch = capture_local_snapshot(
             str(repo), task.pr_base_ref, generated_paths=generated_paths,
         )
+        uncovered_submodules = detect_dirty_submodules(str(repo))
         # Field update, not save_task(task): saving the object read before
         # the snapshot would roll back an abort accepted while it was taken.
         task = self.mission.update_task(
@@ -1180,6 +1181,7 @@ class ExecutionService:
             local_snapshot_sha=snapshot_sha,
             pr_base_ref=base,
             review_paths=changed_files,
+            uncovered_submodules=uncovered_submodules,
         )
         patch_path = self.artifacts.write_text(task.id, 'context/local_diff.patch', patch)
         self.mission.append_event(
@@ -1191,7 +1193,21 @@ class ExecutionService:
                 'previous_snapshot_sha': previous_snapshot,
                 'snapshot_sha': snapshot_sha,
                 'changed_files': len(changed_files),
+                'uncovered_submodules': uncovered_submodules,
                 'artifact_path': patch_path,
             },
         )
+        if uncovered_submodules:
+            self.mission.append_event(
+                task_id=task.id,
+                kind='task.uncovered_submodules_detected',
+                level=EventLevel.WARNING,
+                payload={
+                    'submodules': uncovered_submodules,
+                    'message': (
+                        'Uncommitted changes inside git submodule(s) are not included in the '
+                        f'parent snapshot and are uncovered by this review: {", ".join(uncovered_submodules)}'
+                    ),
+                },
+            )
         return self.db.get_task(task.id) or task

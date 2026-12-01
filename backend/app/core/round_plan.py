@@ -45,6 +45,7 @@ class RoundPlan:
     incremental_active: bool = False
     prior_baseline_sha: str | None = None
     prior_finding_count: int = 0
+    uncovered_submodules: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -59,6 +60,7 @@ class RoundPlan:
             'incremental_active': self.incremental_active,
             'prior_baseline_sha': self.prior_baseline_sha,
             'prior_finding_count': self.prior_finding_count,
+            'uncovered_submodules': list(self.uncovered_submodules),
         }
 
 

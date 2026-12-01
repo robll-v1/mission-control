@@ -453,6 +453,8 @@ const en = {
     outputLanguage: 'Output language',
     idleTimeout: 'Idle timeout',
     builtInDefault: 'Built-in default',
+    uncoveredSubmodulesBanner: (paths: string) =>
+      `Uncovered submodules: uncommitted changes inside ${paths} are not included in the parent snapshot and were not reviewed.`,
   },
 }
 
@@ -862,6 +864,8 @@ const zhCN: Messages = {
     outputLanguage: '输出语言',
     idleTimeout: '空闲超时',
     builtInDefault: '内置默认',
+    uncoveredSubmodulesBanner: (paths) =>
+      `未覆盖子模块：${paths} 内存在未提交改动，不会进入父仓库快照，本轮审查未覆盖这些改动。`,
   },
 }
 

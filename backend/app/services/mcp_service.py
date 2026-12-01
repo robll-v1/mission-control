@@ -581,6 +581,7 @@ class McpReviewService:
                 review_focus=review_focus,
                 pr_base_ref=local.base_branch,
                 review_paths=local.changed_files,
+                uncovered_submodules=local.uncovered_submodules,
                 local_head_sha=local.head_sha,
                 local_snapshot_sha=local.snapshot_sha,
             )
@@ -592,6 +593,7 @@ class McpReviewService:
                     'base_branch': local.base_branch,
                     'artifact_paths': [diff_path],
                     'changed_files': len(local.changed_files),
+                    'uncovered_submodules': local.uncovered_submodules,
                     'diff_size_bytes': len(local.diff_text.encode('utf-8')),
                 },
             )
@@ -762,6 +764,7 @@ class McpReviewService:
             'summary': result.summary if result is not None else '',
             'finding_counts': counts,
             'attestation_counts': summarize_attestations(tracked_findings),
+            'uncovered_submodules': list(task.uncovered_submodules),
             'findings': [
                 {
                     'id': f.id,

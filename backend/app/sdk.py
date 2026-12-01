@@ -101,6 +101,7 @@ class ReviewReport:
     round_plan: RoundPlan | None = None
     disposition: RoundDisposition | None = None
     continuation: ContinuationDecision | None = None
+    uncovered_submodules: list[str] = field(default_factory=list)
 
 
 class ReviewEngine:
@@ -329,6 +330,7 @@ class ReviewEngine:
             review_focus=review_focus,
             pr_base_ref=local.base_branch,
             review_paths=local.changed_files,
+            uncovered_submodules=local.uncovered_submodules,
             local_head_sha=local.head_sha,
             local_snapshot_sha=local.snapshot_sha,
         )
@@ -341,6 +343,7 @@ class ReviewEngine:
             payload={
                 'base_branch': local.base_branch,
                 'changed_files': len(local.changed_files),
+                'uncovered_submodules': local.uncovered_submodules,
                 'diff_size_bytes': len(local.diff_text.encode('utf-8')),
             },
         )
@@ -553,6 +556,7 @@ class ReviewEngine:
             incremental_active=is_incremental,
             prior_baseline_sha=previous_sha,
             prior_finding_count=len(previous_findings),
+            uncovered_submodules=tuple(task.uncovered_submodules),
         )
         self._engine.append_event(
             task_id=task.id,
@@ -697,11 +701,17 @@ class ReviewEngine:
         resolved_findings: list[StoredFinding] = []
         report_verdict = disposition.aggregate_verdict
         report_passed = disposition.passed
-        report_summary = (
-            f'{result.summary}\n\n{disposition.summary_note}'.strip()
-            if disposition.summary_note
-            else result.summary
-        )
+        fresh_task_for_cov = self._db.get_task(task.id) or task
+        uncovered_submodules = list(fresh_task_for_cov.uncovered_submodules)
+        summary_parts = [result.summary]
+        if disposition.summary_note:
+            summary_parts.append(disposition.summary_note)
+        if uncovered_submodules:
+            summary_parts.append(
+                'Coverage warning: uncommitted changes inside git submodule(s) '
+                f'({", ".join(uncovered_submodules)}) are not included in the parent snapshot and were not reviewed.'
+            )
+        report_summary = '\n\n'.join(part for part in summary_parts if part).strip()
         report_severity_counts = dict(disposition.severity_counts)
         can_continue = not report_passed and rounds_executed < max_rounds
 
@@ -737,6 +747,7 @@ class ReviewEngine:
             round_plan=round_plan,
             disposition=disposition,
             continuation=continuation,
+            uncovered_submodules=uncovered_submodules,
         )
 
     # ------------------------------------------------------------------

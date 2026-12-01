@@ -42,6 +42,7 @@ export type Task = {
   local_head_sha?: string | null
   local_snapshot_sha?: string | null
   review_paths: string[]
+  uncovered_submodules?: string[]
   latest_review_result?: ReviewResult | null
   updated_at: number
   created_at?: number

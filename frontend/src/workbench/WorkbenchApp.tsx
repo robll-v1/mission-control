@@ -1057,6 +1057,14 @@ export function WorkbenchApp() {
                   </div>
                 </div>
 
+                {selectedTask.uncovered_submodules && selectedTask.uncovered_submodules.length > 0 && (
+                  <div role="status" className="wb-alert wb-alert-warn">
+                    <span>
+                      {t.workbench.uncoveredSubmodulesBanner(selectedTask.uncovered_submodules.join(', '))}
+                    </span>
+                  </div>
+                )}
+
                 {isSelectedActive && (
                   <ProgressStepper
                     task={selectedTask}

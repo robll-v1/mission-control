@@ -190,8 +190,13 @@ def _review_error(
     sys.exit(2)
 
 
-def _no_changes_payload(base: str | None, message: str) -> dict:
-    return {
+def _no_changes_payload(
+    base: str | None,
+    message: str,
+    *,
+    uncovered_submodules: list[str] | None = None,
+) -> dict:
+    payload = {
         'task_id': '',
         'status': 'no_changes',
         'verdict': 'inconclusive',
@@ -205,6 +210,9 @@ def _no_changes_payload(base: str | None, message: str) -> dict:
         'can_continue': False,
         'base': base,
     }
+    if uncovered_submodules:
+        payload['uncovered_submodules'] = list(uncovered_submodules)
+    return payload
 
 
 def _ok(msg: str) -> None:
@@ -1715,15 +1723,28 @@ def cmd_review(args: argparse.Namespace) -> None:
         if base:
             committed = run_text(['git', 'diff', '--quiet', f'{base}...HEAD'], cwd=repo_path)
             staged = run_text(['git', 'diff', '--cached', '--quiet'], cwd=repo_path)
-            unstaged = run_text(['git', 'diff', '--quiet'], cwd=repo_path)
+            # Ignore dirty submodule working trees here because parent snapshots cannot
+            # include uncommitted submodule edits; detect_dirty_submodules() below warns explicitly.
+            unstaged = run_text(['git', 'diff', '--quiet', '--ignore-submodules=dirty'], cwd=repo_path)
             untracked = run_text(['git', 'ls-files', '--others', '--exclude-standard'], cwd=repo_path)
             if committed.returncode == 0 and staged.returncode == 0 and unstaged.returncode == 0 \
                     and not (untracked.stdout or '').strip():
+                from app.services.local_review_service import detect_dirty_submodules
+
+                dirty_subs = detect_dirty_submodules(repo_path)
                 message = f'No changes detected against {base}.'
+                if dirty_subs:
+                    message += (
+                        f' Note: uncommitted changes inside submodule(s) ({", ".join(dirty_subs)}) '
+                        'are not covered by parent snapshots.'
+                    )
                 _eprint(f'{_SYM_WARN} {message}')
-                _eprint('    Nothing to review; make a commit, stage changes, or add an untracked file, then re-run.')
+                if dirty_subs:
+                    _eprint(f'    Uncovered submodules: {", ".join(dirty_subs)} (commit inside submodule or review it directly).')
+                else:
+                    _eprint('    Nothing to review; make a commit, stage changes, or add an untracked file, then re-run.')
                 if output_format == 'json':
-                    _print_json(_no_changes_payload(base, message))
+                    _print_json(_no_changes_payload(base, message, uncovered_submodules=dirty_subs))
                 sys.exit(0)
 
     is_jury = bool(getattr(args, 'jury', False))
@@ -1866,6 +1887,12 @@ def cmd_review(args: argparse.Namespace) -> None:
                 print(f'   Jurors: {", ".join(jury_res.get("jurors") or [])}')
                 if jury_res.get('summary'):
                     print(f'   {jury_res["summary"]}')
+                uncovered_jury_subs = jury_res.get('uncovered_submodules') or []
+                if uncovered_jury_subs:
+                    print(
+                        f'{_SYM_WARN} Uncovered submodule(s) (uncommitted changes excluded from parent snapshot): '
+                        f'{", ".join(uncovered_jury_subs)}'
+                    )
                 if jury_res.get('error'):
                     print(f'{_SYM_WARN} Error: {jury_res["error"]}')
             if not jury_res.get('ok'):
@@ -2029,6 +2056,8 @@ def _report_to_json(report, *, verification: dict | None = None) -> dict:
         output['disposition'] = report.disposition.to_dict()
     if getattr(report, 'continuation', None) is not None:
         output['continuation'] = report.continuation.to_dict()
+    if getattr(report, 'uncovered_submodules', None):
+        output['uncovered_submodules'] = list(report.uncovered_submodules)
 
     if verification is not None:
         output['verification'] = verification
@@ -2059,6 +2088,13 @@ def _print_review_markdown(report, *, verification: dict | None = None) -> None:
 
     if report.error:
         print(f'{_SYM_WARN} Error: {report.error["message"]}')
+        print()
+
+    if getattr(report, 'uncovered_submodules', None):
+        print(
+            f'{_SYM_WARN} Uncovered submodule(s) (uncommitted changes excluded from parent snapshot): '
+            f'{", ".join(report.uncovered_submodules)}'
+        )
         print()
 
     if report.summary:
