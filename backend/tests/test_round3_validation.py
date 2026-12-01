@@ -241,3 +241,43 @@ def test_validation_does_not_hang_if_background_child_keeps_stdout_open(git_repo
                     os.kill(child_pid, 9)
             except (OSError, ValueError):
                 pass
+
+
+def test_validation_spawn_runtime_error_marks_check_failed_instead_of_running(
+    git_repo: Path,
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Codex v0.3.0 audit P2 repro: Windows Job Object RuntimeError must finalize CheckRun as failed."""
+    (git_repo / '.amc.yaml').write_text(
+        yaml.safe_dump({
+            'validation': {
+                'default_mode': 'standard',
+                'checks': {
+                    'unit': {'command': 'echo ok', 'modes': ['standard']},
+                },
+            },
+        }),
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(
+        'app.core.validation.spawn_managed_process',
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError('failed to bind Windows Job Object for process 1234')
+        ),
+    )
+    db, _mission, svc, task = _make_service(tmp_path, git_repo)
+    svc._validate_task_guarded(task.id, 'standard', reserved=False)
+
+    refreshed = db.get_task(task.id)
+    assert refreshed is not None
+    assert refreshed.status == TaskStatus.WAITING_HUMAN
+
+    checks = db.list_check_runs(task.id)
+    assert len(checks) == 1
+    assert checks[0].status == 'failed'
+    assert checks[0].exit_code == -1
+    finished = [e for e in db.list_events(task.id) if e.kind == 'validation.finished']
+    assert len(finished) == 1
+    assert finished[0].payload['status'] == 'failed'
+    assert 'Windows Job Object' in finished[0].payload['error']

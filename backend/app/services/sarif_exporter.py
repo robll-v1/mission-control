@@ -334,7 +334,8 @@ def report_to_sarif(
     for finding in getattr(report, 'findings', None) or []:
         severity = _normalize_severity(_get_field(finding, 'severity', 'medium'))
         level = _sarif_level(severity)
-        category = _normalize_category(_get_field(finding, 'category', 'general'))
+        raw_category = str(_get_field(finding, 'category', '') or '')
+        category = _normalize_category(raw_category or 'general')
         rule_id = _register_rule(rules, category=category, level=level)
 
         raw_path = _get_field(finding, 'path', '')
@@ -343,7 +344,7 @@ def report_to_sarif(
         detail = str(_get_field(finding, 'detail', '') or '')
         fp = str(_get_field(finding, 'fingerprint', '') or '') or compute_fingerprint(
             str(raw_path or ''),
-            category,
+            raw_category,
             summary,
         )
 
@@ -443,7 +444,8 @@ def jury_result_to_sarif(
     for finding in jury_res.get('findings') or []:
         severity = _normalize_severity(_get_field(finding, 'severity', 'medium'))
         level = _sarif_level(severity)
-        category = _normalize_category(_get_field(finding, 'category', 'general'))
+        raw_category = str(_get_field(finding, 'category', '') or '')
+        category = _normalize_category(raw_category or 'general')
         rule_id = _register_rule(rules, category=category, level=level)
 
         raw_path = _get_field(finding, 'path', '')
@@ -452,7 +454,7 @@ def jury_result_to_sarif(
         detail = str(_get_field(finding, 'detail', '') or '')
         fp = str(_get_field(finding, 'fingerprint', '') or '') or compute_fingerprint(
             str(raw_path or ''),
-            category,
+            raw_category,
             summary,
         )
 

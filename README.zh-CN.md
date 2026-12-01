@@ -80,6 +80,9 @@ uvx agent-mission-control review --backend codex --reasoning high --verify-with 
 # 或直接运行同快照双模型盲审（2 个不同本地 CLI 并行独立审，仅对 1/2 独有分歧定向冷证伪）
 uvx agent-mission-control review --jury --format json --exit-code
 
+# 或导出 SARIF 2.1.0 报告接入 GitHub Code Scanning / VS Code SARIF Viewer（支持常规、--verify-with 与 --jury）
+uvx agent-mission-control review --jury --format sarif > amc.sarif.json
+
 # 或直接启动本地 Web 工作台（内置 React 静态包，无需 Node.js）
 uvx agent-mission-control start
 ```
@@ -189,7 +192,7 @@ cd frontend && npm ci && npx tsc --noEmit && npm test && npm run build
 
 ```bash
 # CLI
-amc review [PR_URL] [--repo PATH] [--backend codex|claude-code|opencode|copilot] [--model MODEL] [--reasoning LEVEL] [--verify-with auto|BACKEND] [--jury [--jury-backends A,B]] [--focus TEXT] [--format json] [--exit-code]
+amc review [PR_URL] [--repo PATH] [--backend codex|claude-code|opencode|copilot] [--model MODEL] [--reasoning LEVEL] [--verify-with auto|BACKEND] [--jury [--jury-backends A,B]] [--focus TEXT] [--format markdown|json|sarif] [--exit-code]
 amc start [--port 8000] [--no-browser]   # amc status / amc stop / amc doctor / amc init [--global]
 ```
 
@@ -239,6 +242,8 @@ validation:
 - **列出模型不等于账号一定可调用**：模型与推理档位来自本机缓存、帮助信息或配置文件，只有真实调用才能验证账号权限与额度。
 - **PATH shim 是护栏而非系统沙箱**：目前仅 Codex CLI 启用 `--sandbox read-only`，界面也仅在当前轮使用 Codex 时展示沙箱标签。
 - **未再提及不等于已修复**：后续轮次未再报出的问题只记为 `Unverified`（或在对应位置代码发生变动时标为 `Likely fixed`），系统绝不会自动标为 `Resolved`。
+- **子模块未提交改动显式标为未覆盖**：父仓库快照仅覆盖父仓库内的已暂存、未暂存与未跟踪文件；若检测到 git submodule 内有未提交改动，会在 CLI、JSON、SARIF、MCP 与 Web 工作台横幅中显式标出 `uncovered_submodules`，提示先在子模块内提交或直接针对子模块路径审查。
+- **跨进程 SQLite 租约保护共享状态**：Web、MCP、CLI 与 SDK 进程通过 SQLite 任务租约协同，确保并发会话或服务重启恢复时不会误中断进行中的审查，也不会误删其他进程的隔离 worktree。
 - **严格本地回环安全**：Web 服务默认仅监听 `127.0.0.1` 并校验精确 `Host`/`Origin`；`Open in editor` 仅允许白名单原生可执行文件打开仓库根目录内的常规文件；仓库预检禁用 `core.fsmonitor` 等仓库配置外部命令并关闭可选索引锁写入。
 
 ## 许可证
