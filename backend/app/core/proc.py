@@ -266,7 +266,7 @@ def _close_windows_job(job_handle: int | None) -> None:
         pass
 
 
-def spawn_managed_process(cmd: Sequence[str], **popen_kwargs: Any) -> subprocess.Popen[Any]:
+def spawn_managed_process(cmd: Sequence[str] | str, **popen_kwargs: Any) -> subprocess.Popen[Any]:
     """Spawn a subprocess isolated in its own process group (Unix) or Job Object (Windows).
 
     On Windows, the process is created suspended, bound to a kill-on-close Job

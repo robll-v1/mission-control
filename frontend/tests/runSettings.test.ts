@@ -548,3 +548,54 @@ test('formatRoundSettingsLabel formats agent, model, and raw reasoning level', (
   assert.equal(normalizeReviewLang('en-US'), 'en')
   assert.equal(normalizeReviewLang(null), 'en')
 })
+
+test('createRunDraft respects non-round sources on switched backends instead of locking repo models', () => {
+  // Codex Audit 3 P2 repro:
+  // Global saved config only configures codex, NOT claude-code.
+  // Round 1 ran on claude-code with a repo-configured model (sources.model === 'repo').
+  const savedCodexOnly: SavedConfig = {
+    backend: 'codex',
+    model: 'gpt-6.2-sol',
+    reasoning: 'xhigh',
+    variant: 'xhigh',
+    per_backend: {
+      codex: { model: 'gpt-6.2-sol', reasoning: 'xhigh', variant: 'xhigh' },
+    },
+  }
+  const task = { backend: 'codex', model: null, reasoning: null, language: 'en' }
+  const repoBackedClaudeRound = {
+    backend: 'claude-code',
+    model: 'claude-repo-model',
+    reasoning: 'high',
+    language: 'en',
+    settings: {
+      agent: 'claude-code',
+      model: 'claude-repo-model',
+      reasoning: 'high',
+      language: 'en',
+      sources: { agent: 'round', model: 'repo', reasoning: 'repo', language: 'default' },
+    },
+  }
+  const draft = createRunDraft(task, repoBackedClaudeRound, savedCodexOnly, null)
+  assert.equal(draft.agent, 'claude-code')
+  assert.equal(draft.model, 'claude-repo-model')
+  assert.equal(draft.reasoning, 'high')
+  // Must NOT lock repo-sourced model/reasoning as explicit round overrides
+  assert.equal(draft.explicit.model, false)
+  assert.equal(draft.explicit.reasoning, false)
+  assert.deepEqual(buildStartRoundPayload(draft), {
+    language: 'en',
+    backend: 'claude-code',
+  })
+
+  // Legacy round (no sources) on an agent absent from saved config must also not fabricate overrides
+  const legacyRound = {
+    backend: 'claude-code',
+    model: 'claude-repo-model',
+    reasoning: 'high',
+    language: 'en',
+  }
+  const legacyDraft = createRunDraft(task, legacyRound, savedCodexOnly, null)
+  assert.equal(legacyDraft.explicit.model, false)
+  assert.equal(legacyDraft.explicit.reasoning, false)
+})
