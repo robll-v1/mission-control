@@ -56,8 +56,8 @@ from app.core.models import (
 )
 from app.core.proc import (
     mark_termination_requested,
+    run_managed_line_process,
     run_text,
-    spawn_managed_process,
     terminate_process_tree,
     wait_for_process_exit,
 )
@@ -246,6 +246,7 @@ class BlindJuryService:
 
         self._lock = threading.Lock()
         self._active: dict[str, _ActiveJury] = {}
+        self._by_id: dict[str, _ActiveJury] = {}
 
     def is_running(self, task_id: str) -> bool:
         with self._lock:
@@ -332,6 +333,13 @@ class BlindJuryService:
         )
         with self._lock:
             self._active[task_id] = active
+            self._by_id[jury_id] = active
+            if len(self._by_id) > 256:
+                for old_id in list(self._by_id.keys()):
+                    if old_id != jury_id and self._by_id[old_id].done.is_set():
+                        self._by_id.pop(old_id, None)
+                        if len(self._by_id) <= 256:
+                            break
 
         try:
             worker = threading.Thread(
@@ -359,9 +367,15 @@ class BlindJuryService:
             'snapshot_sha': task.local_snapshot_sha or task.pr_head_sha,
         }
 
-    def wait(self, task_id: str, timeout: float | None = None) -> dict[str, Any] | None:
+    def wait(
+        self,
+        task_id: str,
+        timeout: float | None = None,
+        *,
+        jury_id: str | None = None,
+    ) -> dict[str, Any] | None:
         with self._lock:
-            active = self._active.get(task_id)
+            active = self._by_id.get(jury_id) if jury_id else self._active.get(task_id)
         if active is None:
             return None
         active.done.wait(timeout=timeout)
@@ -414,10 +428,12 @@ class BlindJuryService:
             procs = list(active.processes)
 
         for proc in procs:
-            if proc.poll() is None:
-                mark_termination_requested(proc)
-                terminate_process_tree(proc, grace_sec=2.0)
+            mark_termination_requested(proc)
+            terminate_process_tree(proc, grace_sec=2.0)
+            try:
                 wait_for_process_exit(proc, timeout=3.0)
+            except subprocess.TimeoutExpired:
+                pass
         return True
 
     def _run_guarded(
@@ -511,89 +527,55 @@ class BlindJuryService:
         cwd: str,
         timeout_sec: float,
     ) -> tuple[str, int | None, bool, str]:
-        """Execute an adapter command safely under ``active`` process tracking."""
+        """Execute an adapter command safely inside the isolated ephemeral worktree ``cwd``."""
         if active.cancel_requested:
             return '', None, False, 'aborted'
 
-        cmd = adapter.make_command(task=task, prompt=prompt_text)
+        # Bind BOTH worktree_path and repo_path to the isolated ephemeral worktree so
+        # adapter flags (Codex --cd, Claude/Copilot --add-dir) never point back to the
+        # user's live working directory.
+        isolated_task = task.model_copy(update={'worktree_path': cwd, 'repo_path': cwd})
+        cmd = adapter.make_command(task=isolated_task, prompt=prompt_text)
         env = prepare_static_review_env(
             self.artifacts.task_dir(task.id) / 'policy-bin',
             base_env=None,
         )
-        proc = spawn_managed_process(
-            cmd,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-        )
-        with self._lock:
-            active.processes.append(proc)
-            cancelled_during_spawn = active.cancel_requested
-        if cancelled_during_spawn:
-            mark_termination_requested(proc)
-            terminate_process_tree(proc, grace_sec=2.0)
-            wait_for_process_exit(proc, timeout=3.0)
-            return '', proc.returncode, False, 'aborted'
-
-        stdout_chunks: list[str] = []
-        stderr_chunks: list[str] = []
-
-        def _drain_stderr() -> None:
-            if proc.stderr is None:
-                return
-            try:
-                for ln in proc.stderr:
-                    stderr_chunks.append(ln)
-            except Exception:
-                pass
-
-        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
-        stderr_thread.start()
-
-        timed_out = False
-
-        def _watch_deadline() -> None:
-            nonlocal timed_out
-            deadline = time.monotonic() + max(1.0, timeout_sec)
-            while proc.poll() is None and not active.cancel_requested:
-                if time.monotonic() >= deadline:
-                    timed_out = True
-                    mark_termination_requested(proc)
-                    terminate_process_tree(proc, grace_sec=2.0)
-                    return
-                time.sleep(0.1)
-
-        watcher = threading.Thread(target=_watch_deadline, daemon=True)
-        watcher.start()
 
         text_parts: list[str] = []
-        try:
-            if proc.stdout is not None:
-                for raw_line in proc.stdout:
-                    stdout_chunks.append(raw_line)
-                    for ev in adapter.parse_stdout_line(raw_line):
-                        if ev.kind == 'agent.text':
-                            chunk = ev.payload.get('text')
-                            if isinstance(chunk, str) and chunk:
-                                text_parts.append(chunk)
-                    if active.cancel_requested:
-                        break
-        finally:
-            wait_for_process_exit(proc, timeout=5.0)
-            stderr_thread.join(timeout=2.0)
-            watcher.join(timeout=2.0)
+
+        def _on_spawn(proc: subprocess.Popen[Any]) -> bool:
+            with self._lock:
+                active.processes.append(proc)
+                return active.cancel_requested
+
+        def _on_cleanup(proc: subprocess.Popen[Any]) -> None:
             with self._lock:
                 if proc in active.processes:
                     active.processes.remove(proc)
 
-        combined = '\n'.join(text_parts).strip() or ''.join(stdout_chunks).strip()
-        err_tail = ''.join(stderr_chunks).strip()[-400:]
-        return combined, proc.returncode, timed_out, err_tail
+        def _on_stdout_line(raw_line: str) -> None:
+            for ev in adapter.parse_stdout_line(raw_line):
+                if ev.kind == 'agent.text':
+                    chunk = ev.payload.get('text')
+                    if isinstance(chunk, str) and chunk:
+                        text_parts.append(chunk)
+
+        stdout_text, stderr_text, returncode, timed_out = run_managed_line_process(
+            cmd,
+            cwd=cwd,
+            env=env,
+            timeout_sec=timeout_sec,
+            is_cancelled=lambda: active.cancel_requested,
+            on_spawn=_on_spawn,
+            on_cleanup=_on_cleanup,
+            on_stdout_line=_on_stdout_line,
+        )
+        if active.cancel_requested:
+            return '', returncode, False, 'aborted'
+
+        combined = '\n'.join(text_parts).strip() or stdout_text.strip()
+        err_tail = stderr_text.strip()[-400:]
+        return combined, returncode, timed_out, err_tail
 
     def _run_one_juror(
         self,

@@ -35,6 +35,7 @@ Process-tree lifecycle helpers (``spawn_managed_process``,
 """
 from __future__ import annotations
 
+import codecs
 import ctypes
 import os
 import signal
@@ -45,7 +46,7 @@ import time
 import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Callable, Literal, Sequence
 
 
 @dataclass
@@ -717,3 +718,180 @@ def terminate_process_tree(
             state.termination_requested = False
             state.terminating = False
             state.done.set()
+
+
+def run_managed_line_process(
+    cmd: Sequence[str] | str,
+    *,
+    cwd: str | Path,
+    env: dict[str, str] | None,
+    timeout_sec: float,
+    is_cancelled: Callable[[], bool],
+    on_spawn: Callable[[subprocess.Popen[Any]], bool] | None = None,
+    on_cleanup: Callable[[subprocess.Popen[Any]], None] | None = None,
+    on_stdout_line: Callable[[str], None] | None = None,
+) -> tuple[str, str, int | None, bool]:
+    """Run a managed subprocess with streaming UTF-8 line delivery and strict tree teardown.
+
+    Keeps the process leader unreaped while stdout/stderr pipes remain open so a
+    fast-exiting parent whose background descendant inherited stdout/stderr stays
+    bound to its PGID (Unix) or Job Object (Windows) until timeout or cancel kills
+    the entire tree.
+
+    Returns ``(stdout_text, stderr_text, returncode, timed_out)``.
+    """
+    proc = spawn_managed_process(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    cancelled_during_spawn = bool(on_spawn(proc)) if on_spawn is not None else is_cancelled()
+    if cancelled_during_spawn:
+        mark_termination_requested(proc)
+        terminate_process_tree(proc, grace_sec=2.0)
+        try:
+            wait_for_process_exit(proc, timeout=3.0)
+        except subprocess.TimeoutExpired:
+            pass
+        if on_cleanup is not None:
+            on_cleanup(proc)
+        return '', '', proc.returncode, False
+
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+
+    def _drain_stdout() -> None:
+        stream = proc.stdout
+        if stream is None:
+            return
+        decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        read_fn = getattr(stream, 'read1', stream.read)
+        pending = ''
+        try:
+            while True:
+                raw = read_fn(4096)
+                if not raw:
+                    tail = decoder.decode(b'', final=True).replace('\r\n', '\n')
+                    if tail:
+                        stdout_chunks.append(tail)
+                        pending += tail
+                    if pending and on_stdout_line is not None and not is_cancelled():
+                        try:
+                            on_stdout_line(pending)
+                        except Exception:
+                            pass
+                    break
+                text = decoder.decode(raw, final=False).replace('\r\n', '\n')
+                if not text:
+                    continue
+                stdout_chunks.append(text)
+                if on_stdout_line is not None and not is_cancelled():
+                    pending += text
+                    while '\n' in pending:
+                        line, pending = pending.split('\n', 1)
+                        try:
+                            on_stdout_line(line + '\n')
+                        except Exception:
+                            pass
+                        if is_cancelled():
+                            break
+        except Exception:
+            pass
+
+    def _drain_stderr() -> None:
+        stream = proc.stderr
+        if stream is None:
+            return
+        decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        read_fn = getattr(stream, 'read1', stream.read)
+        try:
+            while True:
+                raw = read_fn(4096)
+                if not raw:
+                    tail = decoder.decode(b'', final=True).replace('\r\n', '\n')
+                    if tail:
+                        stderr_chunks.append(tail)
+                    break
+                text = decoder.decode(raw, final=False).replace('\r\n', '\n')
+                if text:
+                    stderr_chunks.append(text)
+        except Exception:
+            pass
+
+    stdout_thread = threading.Thread(target=_drain_stdout, daemon=True)
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stdout_thread.start()
+    stderr_thread.start()
+
+    timed_out = False
+    deadline = time.monotonic() + max(0.2, float(timeout_sec))
+
+    try:
+        # Phase 1: wait for pipes to reach EOF WITHOUT reaping `proc` early, so if
+        # the parent exits while a child holds stdout/stderr open, the PGID/Job
+        # Object remains owned and killable when timeout or cancel fires.
+        while stdout_thread.is_alive() or stderr_thread.is_alive():
+            if is_cancelled():
+                mark_termination_requested(proc)
+                terminate_process_tree(proc, grace_sec=2.0)
+                break
+            now = time.monotonic()
+            if now >= deadline:
+                timed_out = True
+                mark_termination_requested(proc)
+                terminate_process_tree(proc, grace_sec=min(2.0, max(0.2, float(timeout_sec))))
+                break
+            step = min(0.05, max(0.01, deadline - now))
+            if stdout_thread.is_alive():
+                stdout_thread.join(timeout=step)
+            else:
+                stderr_thread.join(timeout=step)
+
+        # Phase 2: pipes hit EOF; now wait for leader exit within the remaining budget.
+        if not timed_out and not is_cancelled():
+            while True:
+                if is_cancelled():
+                    mark_termination_requested(proc)
+                    terminate_process_tree(proc, grace_sec=2.0)
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    mark_termination_requested(proc)
+                    terminate_process_tree(proc, grace_sec=min(2.0, max(0.2, float(timeout_sec))))
+                    break
+                try:
+                    wait_for_process_exit(proc, timeout=min(0.05, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+    except BaseException:
+        mark_termination_requested(proc)
+        terminate_process_tree(proc, grace_sec=0.5)
+        raise
+    finally:
+        try:
+            wait_for_process_exit(proc, timeout=3.0)
+        except subprocess.TimeoutExpired:
+            mark_termination_requested(proc)
+            terminate_process_tree(proc, grace_sec=0.5)
+            try:
+                wait_for_process_exit(proc, timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        stdout_thread.join(timeout=2.0)
+        stderr_thread.join(timeout=2.0)
+        # Never call close() on a pipe whose daemon reader is still blocked.
+        for thread, stream in ((stdout_thread, proc.stdout), (stderr_thread, proc.stderr)):
+            if stream is not None and not thread.is_alive():
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        if on_cleanup is not None:
+            on_cleanup(proc)
+
+    return ''.join(stdout_chunks), ''.join(stderr_chunks), proc.returncode, timed_out

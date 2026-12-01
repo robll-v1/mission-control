@@ -208,6 +208,7 @@ class McpReviewService:
 
         self._lock = threading.Lock()
         self._launches: dict[str, _LaunchRecord] = {}
+        self._pending_ops: dict[str, tuple[str, str]] = {}
         self._owned_task_ids: set[str] = set()
 
     @classmethod
@@ -450,6 +451,7 @@ class McpReviewService:
                     task_id=task.id,
                 )
             self._launches[task.id] = launch
+            self._pending_ops.pop(task.id, None)
             self._owned_task_ids.add(task.id)
 
         def _launch_worker() -> None:
@@ -654,6 +656,59 @@ class McpReviewService:
         if task is None:
             return _error_payload('task_not_found', f'Task not found: {clean_id}')
 
+        # If this MCP session has a pending async Cold Falsification or Blind Jury
+        # operation for `task_id`, wait on and return THAT operation's real result
+        # (including failures and juror errors) rather than falling back to the
+        # base review task verdict.
+        with self._lock:
+            pending_op = self._pending_ops.get(clean_id)
+        if pending_op is not None:
+            op_kind, op_id = pending_op
+            if op_kind == 'verification':
+                finished = self.verification.wait(
+                    clean_id,
+                    timeout=float(clamped_wait),
+                    verification_id=op_id,
+                )
+                if finished is not None:
+                    with self._lock:
+                        if self._pending_ops.get(clean_id) == pending_op:
+                            self._pending_ops.pop(clean_id, None)
+                    return {**finished, 'done': True, 'operation': 'verification'}
+                latest = self.db.get_task(clean_id) or task
+                return {
+                    'ok': True,
+                    'done': False,
+                    'operation': 'verification',
+                    'verification_id': op_id,
+                    'task_id': clean_id,
+                    'status': latest.status.value,
+                    'stage': latest.current_stage,
+                    'next_step': f"Call wait_review(task_id='{clean_id}') again.",
+                }
+            if op_kind == 'blind_jury':
+                finished = self.blind_jury.wait(
+                    clean_id,
+                    timeout=float(clamped_wait),
+                    jury_id=op_id,
+                )
+                if finished is not None:
+                    with self._lock:
+                        if self._pending_ops.get(clean_id) == pending_op:
+                            self._pending_ops.pop(clean_id, None)
+                    return {**finished, 'done': True, 'operation': 'blind_jury'}
+                latest = self.db.get_task(clean_id) or task
+                return {
+                    'ok': True,
+                    'done': False,
+                    'operation': 'blind_jury',
+                    'jury_id': op_id,
+                    'task_id': clean_id,
+                    'status': latest.status.value,
+                    'stage': latest.current_stage,
+                    'next_step': f"Call wait_review(task_id='{clean_id}') again.",
+                }
+
         deadline = time.monotonic() + clamped_wait
         while self._is_round_still_running(clean_id, task):
             remaining = deadline - time.monotonic()
@@ -714,22 +769,22 @@ class McpReviewService:
         result = task.latest_review_result
 
         error_detail: str | None = None
-        if task.status == TaskStatus.FAILED:
-            if launch is not None and launch.error:
-                error_detail = launch.error
-            else:
-                for ev in reversed(events):
-                    if ev.kind == 'error' or ev.level.value == 'error':
-                        msg = ev.payload.get('message') or ev.payload.get('error')
-                        if msg:
-                            error_detail = str(msg)
-                            break
-                if error_detail is None:
-                    error_detail = f'Review failed at stage {task.current_stage}.'
+        launch_failed = bool(launch is not None and launch.finished.is_set() and launch.error)
+        if launch_failed and launch is not None:
+            error_detail = launch.error
+        elif task.status == TaskStatus.FAILED:
+            for ev in reversed(events):
+                if ev.kind == 'error' or ev.level.value == 'error':
+                    msg = ev.payload.get('message') or ev.payload.get('error')
+                    if msg:
+                        error_detail = str(msg)
+                        break
+            if error_detail is None:
+                error_detail = f'Review failed at stage {task.current_stage}.'
 
         verdict: str
         passed: bool
-        if task.status == TaskStatus.FAILED:
+        if launch_failed or task.status == TaskStatus.FAILED:
             verdict = 'failed'
             passed = False
         elif task.status == TaskStatus.ABORTED:
@@ -748,7 +803,7 @@ class McpReviewService:
             passed = False
 
         return {
-            'ok': task.status != TaskStatus.FAILED,
+            'ok': (not launch_failed) and task.status != TaskStatus.FAILED,
             'done': True,
             'task_id': clean_id,
             'status': task.status.value,
@@ -884,17 +939,25 @@ class McpReviewService:
         except RuntimeError as exc:
             return _error_payload('verification_unavailable', str(exc))
 
+        ver_id = str(started.get('verification_id') or '')
         with self._lock:
+            self._launches.pop(clean_id, None)
             self._owned_task_ids.add(clean_id)
+            if ver_id:
+                self._pending_ops[clean_id] = ('verification', ver_id)
 
         if clamped_wait > 0:
-            finished = self.verification.wait(clean_id, timeout=float(clamped_wait))
+            finished = self.verification.wait(clean_id, timeout=float(clamped_wait), verification_id=ver_id or None)
             if finished is not None:
-                return {**finished, 'done': True}
+                with self._lock:
+                    if self._pending_ops.get(clean_id) == ('verification', ver_id):
+                        self._pending_ops.pop(clean_id, None)
+                return {**finished, 'done': True, 'operation': 'verification'}
 
         return {
             **started,
             'done': False,
+            'operation': 'verification',
             'next_step': f"Call wait_review(task_id='{clean_id}') to wait for verification results.",
         }
 
@@ -962,17 +1025,25 @@ class McpReviewService:
         except RuntimeError as exc:
             return _error_payload('jury_unavailable', str(exc))
 
+        jury_id = str(started.get('jury_id') or '')
         with self._lock:
+            self._launches.pop(clean_id, None)
             self._owned_task_ids.add(clean_id)
+            if jury_id:
+                self._pending_ops[clean_id] = ('blind_jury', jury_id)
 
         if clamped_wait > 0:
-            finished = self.blind_jury.wait(clean_id, timeout=float(clamped_wait))
+            finished = self.blind_jury.wait(clean_id, timeout=float(clamped_wait), jury_id=jury_id or None)
             if finished is not None:
-                return {**finished, 'done': True}
+                with self._lock:
+                    if self._pending_ops.get(clean_id) == ('blind_jury', jury_id):
+                        self._pending_ops.pop(clean_id, None)
+                return {**finished, 'done': True, 'operation': 'blind_jury'}
 
         return {
             **started,
             'done': False,
+            'operation': 'blind_jury',
             'next_step': f"Call wait_review(task_id='{clean_id}') to wait for blind jury results.",
         }
 
