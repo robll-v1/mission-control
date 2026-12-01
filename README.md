@@ -80,6 +80,9 @@ uvx agent-mission-control review --backend codex --reasoning high --verify-with 
 # Or run a Same-Snapshot Blind Dual-Review Jury (2 distinct CLIs in parallel + targeted falsification on 1/2 disagreements)
 uvx agent-mission-control review --jury --format json --exit-code
 
+# Or export SARIF 2.1.0 for GitHub Code Scanning / VS Code SARIF Viewer (works with standard, --verify-with, and --jury)
+uvx agent-mission-control review --jury --format sarif > amc.sarif.json
+
 # Or launch the local Web Workbench (bundled React UI, no Node.js needed)
 uvx agent-mission-control start
 ```
@@ -189,7 +192,7 @@ Default reasoning is always **`Model default`** (`null` — no reasoning flag pa
 
 ```bash
 # CLI
-amc review [PR_URL] [--repo PATH] [--backend codex|claude-code|opencode|copilot] [--model MODEL] [--reasoning LEVEL] [--verify-with auto|BACKEND] [--jury [--jury-backends A,B]] [--focus TEXT] [--format json] [--exit-code]
+amc review [PR_URL] [--repo PATH] [--backend codex|claude-code|opencode|copilot] [--model MODEL] [--reasoning LEVEL] [--verify-with auto|BACKEND] [--jury [--jury-backends A,B]] [--focus TEXT] [--format markdown|json|sarif] [--exit-code]
 amc start [--port 8000] [--no-browser]   # amc status / amc stop / amc doctor / amc init [--global]
 ```
 
@@ -239,6 +242,8 @@ More reading: [architecture &amp; sequence diagrams](docs/architecture-and-seque
 - **Listed models are not call guarantees.** Model and reasoning lists come from local CLI caches, help output, or config files; only a real request proves account access and quota.
 - **PATH shims are guardrails, not an OS sandbox.** Only Codex CLI runs with `--sandbox read-only` (and the UI only shows the sandbox badge when Codex is active).
 - **Silence never equals fixed.** Findings omitted in a later round become `Unverified` (or `Likely fixed` when code at that location changed between snapshots) — never automatically `Resolved`.
+- **Uncommitted submodule edits are surfaced explicitly as uncovered.** Parent-repo snapshots capture staged, unstaged, and untracked files in the parent repository only; uncommitted edits inside git submodules are detected and surfaced as `uncovered_submodules` across CLI, JSON, SARIF, MCP, and the Web Workbench banner so you can commit inside the submodule or review it directly.
+- **Cross-process SQLite leases protect shared state.** Web, MCP, CLI, and SDK processes coordinate active runs and orphan worktree cleanup through SQLite task leases so concurrent sessions never interrupt or prune each other's worktrees.
 - **Loopback-only local security.** The server binds to `127.0.0.1`, enforces exact `Host`/`Origin` validation, restricts `Open in editor` to allowlisted native executables inside the resolved repository root, and disables repo-configured git commands (`core.fsmonitor`, hooks) during status probes.
 
 ## License

@@ -116,7 +116,7 @@ class ValidationService:
             popen_kwargs['shell'] = True
         try:
             proc = spawn_managed_process(spawn_cmd, **popen_kwargs)
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             return '', '', None, f'failed to spawn shell: {exc}'
 
         stdout_chunks: list[str] = []

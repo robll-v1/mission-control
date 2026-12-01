@@ -471,3 +471,49 @@ def test_cli_review_jury_format_sarif(
     assert res['locations'][0]['physicalLocation']['artifactLocation']['uri'] == 'jury_change.py'
     assert res['properties']['consensus'] == '2/2'
 
+
+def test_report_to_sarif_matches_tracked_attestations_when_category_is_empty():
+    """Codex v0.3.0 audit P2 repro: default empty category must match FindingTracker's fingerprint."""
+    rf = ReviewFinding(
+        severity='high',
+        path='backend/app/api/app.py',
+        line=42,
+        summary='Missing lock guard on shared state',
+        # category intentionally left as default ''
+    )
+    tracker_fp = compute_fingerprint(rf.path, rf.category, rf.summary)
+    tf = TrackedFinding(
+        task_id='task-empty-cat',
+        fingerprint=tracker_fp,
+        category='general',
+        severity='high',
+        path=rf.path,
+        line=rf.line,
+        title=rf.summary,
+        detail=rf.summary,
+        attestations=[
+            FindingAttestation(
+                task_id='task-empty-cat',
+                finding_id='f-empty-1',
+                kind='falsification',
+                stance=AttestationStance.CONFIRMED,
+                backend='claude-code',
+                cross_model=True,
+                rationale='Verified race condition in app.py:42.',
+            )
+        ],
+    )
+    report = ReviewReport(
+        task_id='task-empty-cat',
+        verdict=ReviewVerdict.CONCERNS,
+        passed=False,
+        findings=[rf],
+        finding_count=1,
+        rounds_executed=1,
+    )
+    sarif = report_to_sarif(report, tracked_findings=[tf], tool_version='0.3.0')
+    res = sarif['runs'][0]['results'][0]
+    assert res['partialFingerprints']['amcFingerprint/v1'] == tracker_fp
+    assert res['properties']['falsificationStance'] == 'confirmed'
+    assert res['properties']['falsificationBackend'] == 'claude-code'
+
