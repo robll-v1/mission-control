@@ -12,8 +12,14 @@ import yaml
 from app.core.db import Database
 from app.core.mission_engine import MissionEngine
 from app.core.models import EventLevel, TaskStatus
-from app.core.validation import ValidationService
+from app.core.validation import ValidationService, _VALIDATION_SHELL
 from app.services.artifact_store import ArtifactStore
+
+
+def _shell_python_cmd(script: Path) -> str:
+    if _VALIDATION_SHELL:
+        return f'"{Path(sys.executable).as_posix()}" "{script.as_posix()}"'
+    return f'"{sys.executable}" "{script}"'
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -155,13 +161,14 @@ def test_timed_out_validation_kills_entire_child_process_tree(git_repo: Path, tm
         'child.wait()\n',
         encoding='utf-8',
     )
-    cmd = f'"{sys.executable}" "{spawner}"'
+    cmd = _shell_python_cmd(spawner)
+    timeout_sec = 2.5 if sys.platform == 'win32' else 0.8
     (git_repo / '.amc.yaml').write_text(
         yaml.safe_dump({
             'validation': {
                 'default_mode': 'standard',
                 'checks': {
-                    'hang_tree': {'command': cmd, 'timeout': 0.8, 'modes': ['standard']},
+                    'hang_tree': {'command': cmd, 'timeout': timeout_sec, 'modes': ['standard']},
                 },
             },
         }),
@@ -177,7 +184,7 @@ def test_timed_out_validation_kills_entire_child_process_tree(git_repo: Path, tm
     finished = [e for e in db.list_events(task.id) if e.kind == 'validation.finished']
     assert len(finished) == 1
     assert finished[0].payload['status'] == 'failed'
-    assert 'timeout after 0.8s' in finished[0].payload['error']
+    assert f'timeout after {timeout_sec}s' in finished[0].payload['error']
 
     assert pid_file.exists(), 'test helper did not write grandchild PID before timeout'
     child_pid = int(pid_file.read_text(encoding='utf-8').strip())
@@ -210,7 +217,7 @@ def test_validation_does_not_hang_if_background_child_keeps_stdout_open(git_repo
         'print("shell_done", flush=True)\n',
         encoding='utf-8',
     )
-    cmd = f'"{sys.executable}" "{spawner}"'
+    cmd = _shell_python_cmd(spawner)
     started = time.monotonic()
     stdout_text, _stderr_text, exit_code, error_reason = ValidationService._run_check_command(
         cmd,

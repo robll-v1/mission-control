@@ -100,16 +100,22 @@ class ValidationService:
         descendants spawned by the shell) before returning.
         """
         popen_kwargs: dict[str, Any] = dict(
-            shell=True,
             cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
         if _VALIDATION_SHELL:
-            popen_kwargs['executable'] = _VALIDATION_SHELL
+            # On Windows, passing shell=True with executable=bash.exe makes
+            # CPython prepend "cmd.exe /c" to bash's argv (exit 127). Invoke
+            # the resolved POSIX shell directly with "-c" instead.
+            spawn_cmd: list[str] | str = [_VALIDATION_SHELL, '-c', command]
+            popen_kwargs['shell'] = False
+        else:
+            spawn_cmd = command
+            popen_kwargs['shell'] = True
         try:
-            proc = spawn_managed_process(command, **popen_kwargs)
+            proc = spawn_managed_process(spawn_cmd, **popen_kwargs)
         except OSError as exc:
             return '', '', None, f'failed to spawn shell: {exc}'
 
