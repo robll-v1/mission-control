@@ -1805,6 +1805,43 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
                 sys.exit(0)
 
     is_jury = bool(getattr(args, 'jury', False))
+    post_comment = bool(getattr(args, 'post_comment', False))
+    dry_run = bool(getattr(args, 'dry_run', False))
+    if dry_run and not post_comment:
+        _review_error(
+            '--dry-run can only be used together with --post-comment.',
+            code='conflicting_flags',
+            output_format=output_format,
+            hints=['Pass --post-comment --dry-run with a GitHub PR URL to preview the comment without posting.'],
+        )
+    if post_comment:
+        if not pr_url:
+            _review_error(
+                '--post-comment requires a GitHub PR URL.',
+                code='invalid_argument',
+                output_format=output_format,
+                hints=['Usage: amc review https://github.com/<owner>/<repo>/pull/<number> --post-comment'],
+            )
+        from app.services.pr_comment_service import parse_github_pr_url
+
+        try:
+            parse_github_pr_url(pr_url)
+        except ValueError as exc:
+            _review_error(
+                str(exc),
+                code='invalid_pr_url',
+                output_format=output_format,
+                hints=['Use the canonical URL form: https://github.com/<owner>/<repo>/pull/<number>'],
+            )
+        if not dry_run and not shutil.which('gh'):
+            _review_error(
+                'GitHub CLI (`gh`) was not found on PATH; required for --post-comment.',
+                code='gh_unavailable',
+                output_format=output_format,
+                hints=[
+                    'Install GitHub CLI (`gh`) and run `gh auth login`, or pass --dry-run to preview the comment locally.',
+                ],
+            )
     if is_jury and (getattr(args, 'verify_with', None) or '').strip():
         _review_error(
             'Cannot combine --jury and --verify-with: --jury already runs targeted Cold Falsification on 1/2 disagreements.',
@@ -1939,6 +1976,24 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
                 timeout_sec=timeout,
             )
             jury_res['excluded_files'] = list(getattr(engine, '_last_excluded_files', []))
+            pr_comment_result: dict | None = None
+            if post_comment and jury_res.get('ok'):
+                from app.services.pr_comment_service import publish_pr_comment, render_review_comment
+
+                try:
+                    comment_body = render_review_comment(jury_res, pr_url=pr_url)
+                    pr_comment_result = publish_pr_comment(pr_url, comment_body, dry_run=dry_run)
+                except Exception as exc:
+                    _review_error(
+                        f'Failed to publish PR comment: {exc}',
+                        code='pr_comment_failed',
+                        output_format=output_format,
+                    )
+                jury_res['pr_comment'] = pr_comment_result
+                if dry_run:
+                    _eprint(f'Dry run: rendered sticky PR comment for {pr_url} ({len(comment_body)} chars); not posted.')
+                else:
+                    _eprint(f'{_SYM_OK} PR comment {pr_comment_result["action"]}: {pr_comment_result.get("comment_url") or pr_url}')
             if output_format == 'json':
                 _print_json(jury_res)
             elif output_format == 'sarif':
@@ -2042,22 +2097,51 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
                 'error': str(exc),
             }
 
+    tracked_findings_cache = None
+    if getattr(report, 'task_id', None) and hasattr(engine, 'get_tracked_findings') and (output_format == 'sarif' or post_comment):
+        try:
+            tracked_findings_cache = engine.get_tracked_findings(report.task_id)
+        except Exception as exc:
+            label = 'for SARIF metadata' if output_format == 'sarif' else 'for PR comment metadata'
+            _eprint(f'{_SYM_WARN} Could not load tracked findings {label}: {exc}')
+            tracked_findings_cache = None
+
+    verdict = str(getattr(report.verdict, 'value', report.verdict))
+    pr_comment_result: dict | None = None
+    if post_comment and report.error is None and verdict != 'failed':
+        from app.services.pr_comment_service import publish_pr_comment, render_review_comment
+
+        try:
+            comment_body = render_review_comment(
+                report,
+                verification=verification_result,
+                tracked_findings=tracked_findings_cache,
+                pr_url=pr_url,
+            )
+            pr_comment_result = publish_pr_comment(pr_url, comment_body, dry_run=dry_run)
+        except Exception as exc:
+            _review_error(
+                f'Failed to publish PR comment: {exc}',
+                code='pr_comment_failed',
+                output_format=output_format,
+            )
+        if dry_run:
+            _eprint(f'Dry run: rendered sticky PR comment for {pr_url} ({len(comment_body)} chars); not posted.')
+        else:
+            _eprint(f'{_SYM_OK} PR comment {pr_comment_result["action"]}: {pr_comment_result.get("comment_url") or pr_url}')
+
     if output_format == 'json':
-        _print_json(_report_to_json(report, verification=verification_result))
+        payload = _report_to_json(report, verification=verification_result)
+        if pr_comment_result is not None:
+            payload['pr_comment'] = pr_comment_result
+        _print_json(payload)
     elif output_format == 'sarif':
         from app.services.sarif_exporter import report_to_sarif
 
-        tracked_for_sarif = None
-        if getattr(report, 'task_id', None) and hasattr(engine, 'get_tracked_findings'):
-            try:
-                tracked_for_sarif = engine.get_tracked_findings(report.task_id)
-            except Exception as exc:
-                _eprint(f'{_SYM_WARN} Could not load tracked findings for SARIF metadata: {exc}')
-                tracked_for_sarif = None
         sarif = report_to_sarif(
             report,
             verification=verification_result,
-            tracked_findings=tracked_for_sarif,
+            tracked_findings=tracked_findings_cache,
             repo_root=repo_path,
         )
         if getattr(report, 'excluded_files', None) and sarif.get('runs'):
@@ -2074,7 +2158,6 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
         else:
             _print_review_markdown(report, verification=verification_result)
 
-    verdict = str(getattr(report.verdict, 'value', report.verdict))
     if report.error is not None:
         _eprint(f'{_SYM_FAIL} Review failed: {report.error.get("message", "unknown error")}')
         sys.exit(2)
@@ -2415,6 +2498,10 @@ def main() -> None:
                           help='Comma-separated pair of juror backends for --jury (e.g. codex,claude-code; omit to auto-pick top 2 installed CLIs)')
     review_p.add_argument('--no-falsify-disagreements', action='store_true',
                           help='With --jury, skip Cold Falsification on 1/2 unique findings')
+    review_p.add_argument('--post-comment', action='store_true',
+                          help='Post or update an idempotent sticky review comment on the target GitHub PR')
+    review_p.add_argument('--dry-run', action='store_true',
+                          help='With --post-comment, render the PR comment without posting to GitHub')
 
     # doctor subcommand
     doctor_p = sub.add_parser('doctor', help='Run non-LLM static checks on installed agent CLIs and reasoning flags')
