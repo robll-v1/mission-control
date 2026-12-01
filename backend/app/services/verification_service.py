@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import shutil
 import subprocess
 import threading
 import time
@@ -37,7 +38,8 @@ from app.core.models import (
 )
 from app.core.proc import (
     mark_termination_requested,
-    spawn_managed_process,
+    run_managed_line_process,
+    run_text,
     terminate_process_tree,
     wait_for_process_exit,
 )
@@ -106,6 +108,7 @@ class VerificationService:
 
         self._lock = threading.Lock()
         self._active: dict[str, _ActiveVerification] = {}
+        self._by_id: dict[str, _ActiveVerification] = {}
 
     def is_verifying(self, task_id: str) -> bool:
         with self._lock:
@@ -225,6 +228,13 @@ class VerificationService:
 
         with self._lock:
             self._active[task_id] = active
+            self._by_id[verification_id] = active
+            if len(self._by_id) > 256:
+                for old_id in list(self._by_id.keys()):
+                    if old_id != verification_id and self._by_id[old_id].done.is_set():
+                        self._by_id.pop(old_id, None)
+                        if len(self._by_id) <= 256:
+                            break
 
         try:
             worker = threading.Thread(
@@ -258,9 +268,15 @@ class VerificationService:
             'target_count': len(targets),
         }
 
-    def wait(self, task_id: str, timeout: float | None = None) -> dict[str, Any] | None:
+    def wait(
+        self,
+        task_id: str,
+        timeout: float | None = None,
+        *,
+        verification_id: str | None = None,
+    ) -> dict[str, Any] | None:
         with self._lock:
-            active = self._active.get(task_id)
+            active = self._by_id.get(verification_id) if verification_id else self._active.get(task_id)
         if active is None:
             return None
         active.done.wait(timeout=timeout)
@@ -307,10 +323,13 @@ class VerificationService:
             active.cancel_requested = True
             proc = active.process
 
-        if proc is not None and proc.poll() is None:
+        if proc is not None:
             mark_termination_requested(proc)
             terminate_process_tree(proc, grace_sec=2.0)
-            wait_for_process_exit(proc, timeout=3.0)
+            try:
+                wait_for_process_exit(proc, timeout=3.0)
+            except subprocess.TimeoutExpired:
+                pass
         return True
 
     def _run_guarded(
@@ -378,6 +397,48 @@ class VerificationService:
             finally:
                 active.done.set()
 
+    def _create_ephemeral_worktree(self, task: Task, revision: str, suffix: str) -> tuple[str, bool, str]:
+        """Create a fresh isolated detached worktree at ``revision`` for Cold Falsification."""
+        wt_root = self.worktrees._worktrees_root_for_repo(task.repo_path)
+        wt_root.mkdir(parents=True, exist_ok=True)
+        path = wt_root / f'{task.id}-{suffix}'
+        if path.exists():
+            run_text(['git', '-C', task.repo_path, 'worktree', 'remove', '--force', str(path)], timeout=15)
+            shutil.rmtree(path, ignore_errors=True)
+        res = run_text(
+            ['git', '-C', task.repo_path, 'worktree', 'add', '--detach', str(path), revision],
+            timeout=30,
+        )
+        if res.returncode == 0 and path.is_dir():
+            return str(path), True, ''
+        err_msg = (res.stderr or res.stdout or f'git worktree add exited {res.returncode}').strip()
+        return '', False, err_msg
+
+    def _remove_ephemeral_worktree(self, repo_path: str, wt_path: str) -> None:
+        if not wt_path:
+            return
+        try:
+            run_text(['git', '-C', repo_path, 'worktree', 'remove', '--force', wt_path], timeout=15)
+        except Exception:
+            pass
+        shutil.rmtree(wt_path, ignore_errors=True)
+
+    def _resolve_frozen_revision(self, task: Task) -> str:
+        candidate = (
+            task.local_snapshot_sha
+            if task.source_type in ('local_diff', 'local')
+            else (task.pr_head_sha or task.local_snapshot_sha)
+        )
+        if candidate:
+            probe = run_text(
+                ['git', '-C', task.repo_path, 'rev-parse', '--verify', f'{candidate}^{{commit}}'],
+                timeout=15,
+            )
+            if probe.returncode == 0:
+                return candidate
+        _branch, _wt, revision = self.worktrees.ensure_worktree(task)
+        return revision
+
     def _execute_verification(
         self,
         active: _ActiveVerification,
@@ -420,117 +481,89 @@ class VerificationService:
         if active.cancel_requested:
             return self._record_aborted(active, task.id)
 
-        # Reuse the exact frozen snapshot worktree without refreshing local_snapshot_sha.
-        _branch, worktree_path, revision = self.worktrees.ensure_worktree(task)
+        # Always check out a fresh clean detached worktree at the exact frozen
+        # revision instead of reusing task.worktree_path, which could contain
+        # uncommitted edits or untracked files left behind by a prior run/user.
+        revision = self._resolve_frozen_revision(task)
         if active.cancel_requested:
             return self._record_aborted(active, task.id)
 
-        prompt_text = build_falsification_prompt(targets, language=settings.language)
-        self.artifacts.write_text(
-            task.id,
-            f'verification/prompt-{active.id}.md',
-            prompt_text,
+        verify_wt, ok_wt, wt_err = self._create_ephemeral_worktree(
+            task, revision, f'verify-{active.id}',
         )
+        if not ok_wt:
+            raise RuntimeError(f'Failed to prepare clean verification worktree at {revision[:12]}: {wt_err}')
 
-        cmd = adapter.make_command(task=task, prompt=prompt_text)
-        env = prepare_static_review_env(
-            self.artifacts.task_dir(task.id) / 'policy-bin',
-            base_env=None,
-        )
-
-        if active.cancel_requested:
-            return self._record_aborted(active, task.id)
-
-        proc = spawn_managed_process(
-            cmd,
-            cwd=worktree_path,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-        )
-        with self._lock:
-            active.process = proc
-            cancelled_during_spawn = active.cancel_requested
-        if cancelled_during_spawn:
-            mark_termination_requested(proc)
-            terminate_process_tree(proc, grace_sec=2.0)
-            wait_for_process_exit(proc, timeout=3.0)
-            with self._lock:
-                active.process = None
-            return self._record_aborted(active, task.id)
-
-        stdout_chunks: list[str] = []
-        stderr_chunks: list[str] = []
-
-        def _drain_stderr() -> None:
-            if proc.stderr is None:
-                return
-            try:
-                for line in proc.stderr:
-                    stderr_chunks.append(line)
-            except Exception:
-                pass
-
-        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
-        stderr_thread.start()
-
-        timed_out = False
-
-        def _watch_deadline() -> None:
-            nonlocal timed_out
-            deadline = time.monotonic() + max(1.0, timeout_sec)
-            while proc.poll() is None and not active.cancel_requested:
-                if time.monotonic() >= deadline:
-                    timed_out = True
-                    mark_termination_requested(proc)
-                    terminate_process_tree(proc, grace_sec=2.0)
-                    return
-                time.sleep(0.1)
-
-        watcher = threading.Thread(target=_watch_deadline, daemon=True)
-        watcher.start()
-
-        text_parts: list[str] = []
         try:
-            if proc.stdout is not None:
-                for raw_line in proc.stdout:
-                    stdout_chunks.append(raw_line)
-                    for ev in adapter.parse_stdout_line(raw_line):
-                        if ev.kind == 'agent.text':
-                            chunk = ev.payload.get('text')
-                            if isinstance(chunk, str) and chunk:
-                                text_parts.append(chunk)
-                    if active.cancel_requested:
-                        break
-        finally:
-            wait_for_process_exit(proc, timeout=5.0)
-            stderr_thread.join(timeout=2.0)
-            watcher.join(timeout=2.0)
-            with self._lock:
-                active.process = None
+            if active.cancel_requested:
+                return self._record_aborted(active, task.id)
 
-        if active.cancel_requested:
-            return self._record_aborted(active, task.id)
-        if timed_out:
-            raise TimeoutError(f'Verification timed out after {int(timeout_sec)}s')
-
-        raw_combined = '\n'.join(text_parts).strip() or ''.join(stdout_chunks).strip()
-        self.artifacts.write_text(
-            task.id,
-            f'verification/falsification-{active.id}.md',
-            raw_combined,
-        )
-
-        if proc.returncode not in (0, None) and not raw_combined:
-            err_tail = ''.join(stderr_chunks).strip()[-400:]
-            raise RuntimeError(
-                f'Verifier CLI `{settings.agent}` exited with code {proc.returncode}'
-                + (f': {err_tail}' if err_tail else '')
+            prompt_text = build_falsification_prompt(targets, language=settings.language)
+            self.artifacts.write_text(
+                task.id,
+                f'verification/prompt-{active.id}.md',
+                prompt_text,
             )
+
+            isolated_task = task.model_copy(update={'worktree_path': verify_wt, 'repo_path': verify_wt})
+            cmd = adapter.make_command(task=isolated_task, prompt=prompt_text)
+            env = prepare_static_review_env(
+                self.artifacts.task_dir(task.id) / 'policy-bin',
+                base_env=None,
+            )
+
+            if active.cancel_requested:
+                return self._record_aborted(active, task.id)
+
+            text_parts: list[str] = []
+
+            def _on_spawn(proc: subprocess.Popen[Any]) -> bool:
+                with self._lock:
+                    active.process = proc
+                    return active.cancel_requested
+
+            def _on_cleanup(_proc: subprocess.Popen[Any]) -> None:
+                with self._lock:
+                    active.process = None
+
+            def _on_stdout_line(raw_line: str) -> None:
+                for ev in adapter.parse_stdout_line(raw_line):
+                    if ev.kind == 'agent.text':
+                        chunk = ev.payload.get('text')
+                        if isinstance(chunk, str) and chunk:
+                            text_parts.append(chunk)
+
+            stdout_text, stderr_text, returncode, timed_out = run_managed_line_process(
+                cmd,
+                cwd=verify_wt,
+                env=env,
+                timeout_sec=timeout_sec,
+                is_cancelled=lambda: active.cancel_requested,
+                on_spawn=_on_spawn,
+                on_cleanup=_on_cleanup,
+                on_stdout_line=_on_stdout_line,
+            )
+
+            if active.cancel_requested:
+                return self._record_aborted(active, task.id)
+            if timed_out:
+                raise TimeoutError(f'Verification timed out after {int(timeout_sec)}s')
+
+            raw_combined = '\n'.join(text_parts).strip() or stdout_text.strip()
+            self.artifacts.write_text(
+                task.id,
+                f'verification/falsification-{active.id}.md',
+                raw_combined,
+            )
+
+            if returncode not in (0, None) and not raw_combined:
+                err_tail = stderr_text.strip()[-400:]
+                raise RuntimeError(
+                    f'Verifier CLI `{settings.agent}` exited with code {returncode}'
+                    + (f': {err_tail}' if err_tail else '')
+                )
+        finally:
+            self._remove_ephemeral_worktree(task.repo_path, verify_wt)
 
         ordered_ids = [f.id for f in targets]
         parsed, parse_mode = parse_falsification_output(raw_combined, ordered_finding_ids=ordered_ids)

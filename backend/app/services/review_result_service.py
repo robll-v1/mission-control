@@ -109,8 +109,29 @@ class ReviewResultService:
                     task.status = TaskStatus.FAILED
                     task.current_stage = 'review_failed'
                     updated = True
-            latest = ReviewResultService.latest_result(db.list_runs(task.id))
-            if latest is not None and latest != task.latest_review_result:
+            fresh_runs = db.list_runs(task.id)
+            latest_run_with_result = next(
+                (r for r in reversed(fresh_runs) if r.review_result is not None),
+                None,
+            )
+            latest = latest_run_with_result.review_result if latest_run_with_result is not None else None
+            # Preserve a newer Blind Jury verdict stored directly on task.latest_review_result:
+            # blind juries emit `jury.completed` without creating a normal Run row, so an older
+            # Run must never overwrite a more recent jury result during backfill.
+            jury_is_newer = False
+            if latest_run_with_result is not None and task.latest_review_result is not None:
+                latest_jury_ev = next(
+                    (ev for ev in reversed(events) if ev.kind == 'jury.completed'),
+                    None,
+                )
+                if latest_jury_ev is not None:
+                    run_seqs = [ev.seq for ev in events if ev.run_id == latest_run_with_result.id]
+                    if run_seqs:
+                        jury_is_newer = latest_jury_ev.seq > max(run_seqs)
+                    else:
+                        run_ts = latest_run_with_result.ended_at or latest_run_with_result.started_at or 0.0
+                        jury_is_newer = latest_jury_ev.created_at >= run_ts
+            if latest is not None and not jury_is_newer and latest != task.latest_review_result:
                 task.latest_review_result = latest
                 updated = True
             if updated:

@@ -68,11 +68,15 @@ class WorktreeManager:
         for child in sorted(root.iterdir()):
             if not child.is_dir() or child.name in known:
                 continue
-            # Never prune ephemeral blind-jury worktrees (`<task_id>-jury-...`)
-            # belonging to an active/leased task (e.g. an MCP/CLI blind jury).
-            if any(child.name.startswith(f'{tid}-jury-') for tid in active):
+            # Never prune ephemeral blind-jury (`<task_id>-jury-...`) or
+            # verification (`<task_id>-verify-...`) worktrees belonging to an
+            # active/leased task (e.g. an MCP/CLI blind jury or falsification).
+            if any(
+                child.name.startswith(f'{tid}-jury-') or child.name.startswith(f'{tid}-verify-')
+                for tid in active
+            ):
                 continue
-            base_task_id = child.name.split('-jury-', 1)[0]
+            base_task_id = child.name.split('-jury-', 1)[0].split('-verify-', 1)[0]
             leased = False
             if acquire_lease is not None:
                 if not acquire_lease(base_task_id):
