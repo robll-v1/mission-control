@@ -20,6 +20,7 @@ from app.adapters import get_adapter, AVAILABLE_BACKENDS
 from app.core.context_compiler import ContextCompiler
 from app.core.config import UNSET, _UnsetType, load_repo_config, resolve_backend_config
 from app.core.path_filter import filter_review_paths
+from app.core.presets import resolve_preset, merge_preset_options
 from app.core.db import Database
 from app.core.execution import ExecutionService
 from app.core.finding_tracker import (
@@ -243,6 +244,7 @@ class ReviewEngine:
         context: dict | None = None,
         include_paths: list[str] | None = None,
         exclude_paths: list[str] | None = None,
+        preset: str | None = None,
     ) -> Task:
         """Create a review task.
 
@@ -258,6 +260,17 @@ class ReviewEngine:
         self.backend_name = str(resolved['backend'])
         self.model = resolved['model']
 
+        if preset is not None:
+            resolved_preset = resolve_preset(preset, repo_path=str(repo))
+            review_focus, include_paths, exclude_paths = merge_preset_options(
+                resolved_preset,
+                review_focus=review_focus,
+                include_paths=include_paths,
+                exclude_paths=exclude_paths,
+            )
+            preset = resolved_preset.name
+        else:
+            preset = None
         repo_excludes = ((load_repo_config(str(repo)).get('review') or {}).get('exclude_paths') or [])
         if not isinstance(repo_excludes, (list, tuple)):
             repo_excludes = []
@@ -266,14 +279,17 @@ class ReviewEngine:
             task = self._create_pr_task(str(repo), pr_url, review_focus, include_paths, effective_excludes)
         else:
             task = self._create_local_task(str(repo), base, review_focus, context, include_paths, effective_excludes)
-        if include_paths or effective_excludes or self._last_excluded_files:
+        if include_paths or effective_excludes or self._last_excluded_files or preset is not None:
             import json
 
-            self._artifacts.write_text(task.id, 'context/review_scope.json', json.dumps({
+            scope = {
                 'include_paths': include_paths or [],
                 'exclude_paths': effective_excludes,
                 'excluded_files': list(self._last_excluded_files),
-            }))
+            }
+            if preset is not None:
+                scope['preset'] = preset
+            self._artifacts.write_text(task.id, 'context/review_scope.json', json.dumps(scope))
         return task
 
     def _create_pr_task(self, repo_path: str, pr_url: str, review_focus: str, include_paths=None, exclude_paths=None) -> Task:
@@ -541,6 +557,7 @@ class ReviewEngine:
         continuation_policy: str = 'stop_on_aggregate_clear',
         include_paths: list[str] | None = None,
         exclude_paths: list[str] | None = None,
+        preset: str | None = None,
     ) -> ReviewReport:
         """One-shot review: freeze RoundPlan → execute → reconcile disposition → evaluate continuation."""
         start_time = time.time()
@@ -554,7 +571,7 @@ class ReviewEngine:
         previous_sha: str | None = None
         previous_findings: list[StoredFinding] = []
         is_incremental = False
-        has_explicit_scope = bool(include_paths or exclude_paths)
+        has_explicit_scope = bool(include_paths or exclude_paths or preset)
         base_reason = 'pull_request' if pr_url else ('explicit_base' if base else 'auto_detected_branch')
         if incremental and not pr_url and not has_explicit_scope:
             previous_sha, previous_findings = self._load_prior_local_state(repo)
@@ -565,7 +582,7 @@ class ReviewEngine:
 
         # --- Context auto-inference ---
         inferred_focus = review_focus
-        if not review_focus and not pr_url:
+        if not review_focus and not preset and not pr_url:
             inferred_focus = self._infer_review_focus(str(repo), base or 'main')
 
         try:
@@ -577,6 +594,7 @@ class ReviewEngine:
                 context=context,
                 include_paths=include_paths,
                 exclude_paths=exclude_paths,
+                preset=preset,
             )
         except Exception as exc:
             return ReviewReport(
@@ -1038,7 +1056,7 @@ class ReviewEngine:
             return False
         if not isinstance(data, dict):
             return False
-        return bool(data.get('include_paths') or data.get('excluded_files'))
+        return bool(data.get('include_paths') or data.get('excluded_files') or data.get('preset'))
 
     def _load_prior_local_state(self, repo: Path) -> tuple[str | None, list[StoredFinding]]:
         """Read prior local_diff SHA and open findings from SQLite, falling back

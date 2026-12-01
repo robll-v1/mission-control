@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 from app.adapters import AVAILABLE_BACKENDS, get_adapter
 from app.core.backend_detector import BackendDetector
-from app.core.config import UNSET, resolve_backend_config
+from app.core.config import UNSET, load_repo_config, resolve_backend_config
 from app.core.context_compiler import ContextCompiler, normalize_review_language
 from app.core.db import Database
 from app.core.execution import ExecutionService
@@ -27,6 +27,8 @@ from app.core.mission_engine import MissionEngine
 from app.core.models import FindingStatus, Task, TaskStatus
 from app.core.paths import get_db_path, get_runtime_dir, get_worktrees_dir, maybe_import_legacy_db
 from app.core.proc import run_text
+from app.core.presets import resolve_preset, merge_preset_options
+from app.core.path_filter import filter_review_paths
 from app.core.reviewer_selection import normalize_agent_name, select_reviewer_backend
 from app.core.verification_protocol import summarize_attestations
 from app.core.worktree import WorktreeManager
@@ -348,6 +350,7 @@ class McpReviewService:
         model: str | None = None,
         reasoning: str | None = None,
         focus: str | None = None,
+        preset: str | None = None,
         note: str | None = None,
         language: str = 'en',
     ) -> dict[str, Any]:
@@ -377,6 +380,29 @@ class McpReviewService:
         if not resolved_repo.exists() or not resolved_repo.is_dir():
             return _error_payload('invalid_repo_path', f'repo_path does not exist or is not a directory: {raw_repo}')
         repo_str = str(resolved_repo)
+        includes = excludes = None
+        clean_focus = (focus or '').strip()
+        if preset and existing_task is None:
+            try:
+                resolved_preset = resolve_preset(preset, repo_path=repo_str)
+            except ValueError as exc:
+                return _error_payload('unknown_preset', str(exc))
+            clean_focus, includes, excludes = merge_preset_options(
+                resolved_preset, review_focus=clean_focus,
+            )
+            preset = resolved_preset.name
+        elif preset and existing_task is not None:
+            try:
+                resolved_preset = resolve_preset(preset, repo_path=repo_str)
+            except ValueError as exc:
+                return _error_payload('unknown_preset', str(exc))
+            if resolved_preset.include_paths or resolved_preset.exclude_paths:
+                return _error_payload(
+                    'preset_scope_unavailable',
+                    'This preset has path filters that cannot be applied to an existing task. Start a new review without task_id to use it.',
+                )
+            clean_focus, _, _ = merge_preset_options(resolved_preset, review_focus=clean_focus)
+            preset = resolved_preset.name
 
         # Resolve reviewer backend using Option A cross-agent policy.
         configured_default: str | None = None
@@ -410,7 +436,8 @@ class McpReviewService:
 
         clean_model = (model or '').strip() or None
         clean_reasoning = (reasoning or '').strip() or None
-        clean_focus = (focus or '').strip()
+        if existing_task is not None and preset is None:
+            clean_focus = (focus or '').strip()
         clean_note = (note or '').strip() or None
         clean_pr = (pr_url or '').strip() or None
         clean_base = (base or '').strip() or None
@@ -427,6 +454,9 @@ class McpReviewService:
                 reasoning=clean_reasoning,
                 language=clean_language,
                 review_focus=clean_focus,
+                include_paths=includes,
+                exclude_paths=excludes,
+                preset=preset,
             )
             if isinstance(task_or_err, dict):
                 return task_or_err
@@ -463,8 +493,14 @@ class McpReviewService:
                     backend=selection.backend,
                     model=clean_model if model is not None else UNSET,
                     reasoning=clean_reasoning if reasoning is not None else UNSET,
-                    review_focus=clean_focus if focus is not None else None,
+                    review_focus=clean_focus if focus is not None or preset is not None else None,
                 )
+                if preset is not None and existing_task is not None:
+                    self.mission.append_event(
+                        task_id=task.id,
+                        kind='task.review_preset_applied',
+                        payload={'preset': preset},
+                    )
                 launch.run_id = run.id
             except BaseException as exc:
                 launch.error = str(exc)
@@ -520,7 +556,15 @@ class McpReviewService:
         reasoning: str | None,
         language: str,
         review_focus: str,
+        include_paths: list[str] | None = None,
+        exclude_paths: list[str] | None = None,
+        preset: str | None = None,
     ) -> Task | dict[str, Any]:
+        repo_review = load_repo_config(repo_path).get('review') or {}
+        repo_excludes = repo_review.get('exclude_paths', []) if isinstance(repo_review, dict) else []
+        if not isinstance(repo_excludes, (list, tuple)):
+            repo_excludes = []
+        effective_excludes = list(dict.fromkeys([*repo_excludes, *(exclude_paths or [])]))
         if pr_url:
             if not is_github_pr_url(pr_url):
                 return _error_payload('invalid_pr_url', 'pr_url must be a valid GitHub pull request URL.')
@@ -529,6 +573,16 @@ class McpReviewService:
             except (ValueError, RuntimeError) as exc:
                 return _error_payload('pr_ingest_failed', str(exc))
             raw_pr = pr.raw_pr
+            changed_files, excluded_files = filter_review_paths(
+                pr.changed_files, include_patterns=include_paths or (), exclude_patterns=effective_excludes,
+            )
+            from dataclasses import replace
+            allowed = set(changed_files)
+            pr = replace(
+                pr,
+                files=[item for item in pr.files if str(item.get('filename', '')).strip() in allowed],
+                review_comments=[item for item in pr.review_comments if not item.get('path') or item['path'] in allowed],
+            )
             description = pr.to_description(review_focus=review_focus)
             task = self.mission.create_task(
                 title=pr.task_title,
@@ -547,7 +601,7 @@ class McpReviewService:
                 pr_head_ref=str(raw_pr.get('head', {}).get('ref') or '') or None,
                 pr_head_sha=str(raw_pr.get('head', {}).get('sha') or '') or None,
                 pr_base_ref=str(raw_pr.get('base', {}).get('ref') or '') or None,
-                review_paths=pr.changed_files,
+                review_paths=changed_files,
             )
             pr_json_path = self.artifacts.write_text(task.id, 'context/pull_request.json', pr.to_json())
             pr_md_path = self.artifacts.write_text(task.id, 'context/pull_request.md', description)
@@ -557,7 +611,8 @@ class McpReviewService:
                 payload={
                     'source_url': pr_url,
                     'artifact_paths': [pr_json_path, pr_md_path],
-                    'changed_files': len(pr.changed_files),
+                    'changed_files': len(changed_files),
+                    'excluded_files': excluded_files,
                 },
             )
         else:
@@ -567,6 +622,8 @@ class McpReviewService:
                     base=base,
                     review_focus=review_focus,
                     generated_paths=self._generated_paths(repo_path),
+                    include_paths=include_paths,
+                    exclude_paths=effective_excludes,
                 )
             except ValueError as exc:
                 return _error_payload('local_ingest_failed', str(exc))
@@ -597,9 +654,18 @@ class McpReviewService:
                     'changed_files': len(local.changed_files),
                     'uncovered_submodules': local.uncovered_submodules,
                     'diff_size_bytes': len(local.diff_text.encode('utf-8')),
+                    'excluded_files': local.excluded_files,
                 },
             )
 
+        if preset is not None or include_paths or effective_excludes:
+            import json
+            self.artifacts.write_text(task.id, 'context/review_scope.json', json.dumps({
+                'include_paths': include_paths or [],
+                'exclude_paths': effective_excludes,
+                'excluded_files': local.excluded_files if not pr_url else excluded_files,
+                **({'preset': preset} if preset is not None else {}),
+            }))
         try:
             compiled = self.contexts.compile_task(task)
         except Exception as exc:
@@ -993,6 +1059,7 @@ class McpReviewService:
         backends: list[str] | None = None,
         falsify_disagreements: bool = True,
         focus: str | None = None,
+        preset: str | None = None,
         language: str = 'en',
         wait_sec: int = 25,
     ) -> dict[str, Any]:
@@ -1016,6 +1083,18 @@ class McpReviewService:
                 return _error_payload('invalid_jury_request', str(exc))
             except RuntimeError as exc:
                 return _error_payload('jury_requires_two_backends', str(exc))
+            jury_focus = (focus or '').strip()
+            jury_includes = jury_excludes = None
+            clean_preset = None
+            if preset:
+                try:
+                    resolved_preset = resolve_preset(preset, repo_path=str(resolved_repo))
+                except ValueError as exc:
+                    return _error_payload('unknown_preset', str(exc))
+                jury_focus, jury_includes, jury_excludes = merge_preset_options(
+                    resolved_preset, review_focus=jury_focus,
+                )
+                clean_preset = resolved_preset.name
             created = self._create_task(
                 repo_path=str(resolved_repo),
                 pr_url=(pr_url or '').strip() or None,
@@ -1024,11 +1103,19 @@ class McpReviewService:
                 model=None,
                 reasoning=None,
                 language=clean_lang,
-                review_focus=(focus or '').strip(),
+                review_focus=jury_focus,
+                include_paths=jury_includes,
+                exclude_paths=jury_excludes,
+                preset=clean_preset,
             )
             if isinstance(created, dict):
                 return created
             clean_id = created.id
+        elif preset:
+            return _error_payload(
+                'preset_scope_unavailable',
+                'A review preset can only be applied when creating a new jury task. Start a new jury without task_id to use it.',
+            )
 
         clamped_wait = max(0, min(int(wait_sec), _MAX_WAIT_SEC))
         try:

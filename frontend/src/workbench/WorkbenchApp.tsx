@@ -614,6 +614,34 @@ export function WorkbenchApp() {
     }
   }
 
+  const handleExportMarkdown = async () => {
+    if (!selectedTaskId) return
+    try {
+      const response = await fetch(`/api/tasks/${encodeURIComponent(selectedTaskId)}/export/markdown?download=1`)
+      if (!response.ok) {
+        const text = await response.text()
+        let message = text
+        try {
+          const payload = JSON.parse(text) as { detail?: unknown }
+          if (typeof payload.detail === 'string') message = payload.detail
+        } catch {
+          // Keep non-JSON error text as-is.
+        }
+        throw new Error(message || `Request failed (${response.status})`)
+      }
+      const blobUrl = URL.createObjectURL(await response.blob())
+      const anchor = document.createElement('a')
+      anchor.href = blobUrl
+      anchor.download = `amc-review-${selectedTaskId.replace(/[^A-Za-z0-9_-]/g, '_')}.md`
+      document.body.append(anchor)
+      anchor.click()
+      anchor.remove()
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000)
+    } catch (err) {
+      setNotice({ tone: 'error', text: errorMessage(err, (m) => m.errors.exportMarkdown) })
+    }
+  }
+
   const handleExportSarif = async () => {
     if (!selectedTaskId) return
     try {
@@ -1062,6 +1090,13 @@ export function WorkbenchApp() {
                       onClick={() => void handleExportSummary()}
                     >
                       {t.workbench.export}
+                    </button>
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-secondary wb-btn-sm"
+                      onClick={() => void handleExportMarkdown()}
+                    >
+                      {t.workbench.exportMarkdown}
                     </button>
                     <button
                       type="button"

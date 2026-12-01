@@ -178,11 +178,11 @@ def _eprint(msg: str = '') -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
-def _print_json(payload: dict) -> None:
+def _print_json(payload: object) -> None:
     """Write machine-readable output as UTF-8 even when the console codepage differs."""
     text = json.dumps(payload, indent=2, ensure_ascii=False) + '\n'
     if _REVIEW_OUTPUT_PATH is not None:
-        _write_review_output(text, 'json' if not payload.get('version') else 'sarif')
+        _write_review_output(text, 'sarif' if isinstance(payload, dict) and payload.get('version') else 'json')
         return
     stream = getattr(sys.stdout, 'buffer', None)
     if stream is not None:
@@ -1654,6 +1654,23 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
     raw_output = getattr(args, 'output', None)
     _REVIEW_OUTPUT_PATH = None
     _REVIEW_OUTPUT_PATH = (Path(raw_output).expanduser() if Path(raw_output).expanduser().is_absolute() else Path(user_cwd) / Path(raw_output).expanduser()) if raw_output else None
+    raw_repo = args.repo or user_cwd
+    repo_path_obj = Path(raw_repo).expanduser()
+    if getattr(args, 'list_presets', False):
+        from app.core.presets import load_presets
+        presets = load_presets(str(repo_path_obj.resolve()))
+        rows = [presets[name] for name in sorted(presets)]
+        if output_format == 'json':
+            _print_json([
+                {'name': item.name, 'description': item.description, 'focus': item.focus,
+                 'include_paths': list(item.include_paths), 'exclude_paths': list(item.exclude_paths), 'source': item.source}
+                for item in rows
+            ])
+        else:
+            print('NAME           SOURCE   DESCRIPTION')
+            for item in rows:
+                print(f'{item.name:<14} {item.source:<8} {item.description}')
+        return
     if args.rounds < 1:
         _review_error(
             f'--rounds must be a positive integer: got {args.rounds}.',
@@ -1668,8 +1685,6 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
             output_format=output_format,
             hints=['Use --timeout 1 or greater.'],
         )
-    raw_repo = args.repo or user_cwd
-    repo_path_obj = Path(raw_repo).expanduser()
     if not repo_path_obj.exists():
         _review_error(
             f'Repository path does not exist: {repo_path_obj}',
@@ -1685,6 +1700,12 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
             hints=['--repo must point to a directory containing the repository.'],
         )
     repo_path = str(repo_path_obj.resolve())
+    if getattr(args, 'preset', None):
+        from app.core.presets import resolve_preset
+        try:
+            resolve_preset(args.preset, repo_path=repo_path)
+        except ValueError as exc:
+            _review_error(str(exc), code='unknown_preset', output_format=output_format)
     pr_url = args.pr_url if args.pr_url else None
 
     if pr_url:
@@ -1953,6 +1974,7 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
                 review_focus=args.focus or '',
                 include_paths=getattr(args, 'include_paths', None),
                 exclude_paths=getattr(args, 'exclude_paths', None),
+                preset=getattr(args, 'preset', None),
             )
             adapters_map = {name: get_adapter(name) for name in AVAILABLE_BACKENDS}
             mission_obj = getattr(engine, '_engine', None) or getattr(engine, '_mission')
@@ -2043,6 +2065,7 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
             incremental=not getattr(args, 'no_incremental', False),
             include_paths=getattr(args, 'include_paths', None),
             exclude_paths=getattr(args, 'exclude_paths', None),
+            preset=getattr(args, 'preset', None),
         )
     except KeyboardInterrupt:
         _eprint(f'\n{_SYM_FAIL} Review interrupted.')
@@ -2505,6 +2528,8 @@ def main() -> None:
     review_p.add_argument('--output', '-o', dest='output', default=None,
                           help='Write the formatted report atomically to this file')
     review_p.add_argument('--focus', '-f', default=None, help='Review focus (e.g. "security", "performance")')
+    review_p.add_argument('--preset', default=None, help='Built-in or .amc.yaml review preset')
+    review_p.add_argument('--list-presets', action='store_true', help='List built-in and repository review presets and exit')
     review_p.add_argument('--timeout', type=int, default=600,
                           help='Positive integer, per-round timeout in seconds (default: 600)')
     review_p.add_argument('--exit-code', action='store_true',

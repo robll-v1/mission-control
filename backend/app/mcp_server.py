@@ -103,6 +103,7 @@ async def start_review(
     model: Annotated[str | None, 'Optional model ID override for this round.'] = None,
     reasoning: Annotated[str | None, "Optional reasoning effort override (e.g. 'low', 'medium', 'high')."] = None,
     focus: Annotated[str | None, "Optional review focus (e.g. 'security, concurrency, edge cases')."] = None,
+    preset: Annotated[str | None, 'Optional built-in or .amc.yaml review preset.'] = None,
     note: Annotated[str | None, 'Optional note for this review round (e.g. what changed since round 1).'] = None,
     language: Annotated[str, "Review output language: 'en' (default) or 'zh-CN'."] = 'en',
 ) -> str:
@@ -118,6 +119,7 @@ async def start_review(
         model=model,
         reasoning=reasoning,
         focus=focus,
+        preset=preset,
         note=note,
         language=language,
     )
@@ -216,6 +218,7 @@ async def run_blind_jury(
         'When true (default), automatically run 1-pass Cold Falsification on 1/2 unique findings using the other juror (0 extra tokens on 2/2 consensus items).',
     ] = True,
     focus: Annotated[str | None, 'Optional review focus area when creating a new task.'] = None,
+    preset: Annotated[str | None, 'Optional built-in or .amc.yaml review preset.'] = None,
     language: Annotated[str, "Review output language: 'en' (default) or 'zh-CN'."] = 'en',
     wait_sec: Annotated[
         int,
@@ -232,6 +235,7 @@ async def run_blind_jury(
         backends=backends,
         falsify_disagreements=falsify_disagreements,
         focus=focus,
+        preset=preset,
         language=language,
         wait_sec=wait_sec,
     )
