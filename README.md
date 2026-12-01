@@ -80,8 +80,8 @@ uvx agent-mission-control review --backend codex --reasoning high --verify-with 
 # Or run a Same-Snapshot Blind Dual-Review Jury (2 distinct CLIs in parallel + targeted falsification on 1/2 disagreements)
 uvx agent-mission-control review --jury --format json --exit-code
 
-# Or export SARIF 2.1.0 for GitHub Code Scanning / VS Code SARIF Viewer (works with standard, --verify-with, and --jury)
-uvx agent-mission-control review --jury --format sarif > amc.sarif.json
+# Or export SARIF 2.1.0 atomically for GitHub Code Scanning / VS Code SARIF Viewer (supports --include/--exclude scoping)
+uvx agent-mission-control review --jury --exclude 'dist/**' --format sarif -o amc.sarif.json --exit-code
 
 # Or launch the local Web Workbench (bundled React UI, no Node.js needed)
 uvx agent-mission-control start
@@ -192,7 +192,7 @@ Default reasoning is always **`Model default`** (`null` — no reasoning flag pa
 
 ```bash
 # CLI
-amc review [PR_URL] [--repo PATH] [--backend codex|claude-code|opencode|copilot] [--model MODEL] [--reasoning LEVEL] [--verify-with auto|BACKEND] [--jury [--jury-backends A,B]] [--focus TEXT] [--format markdown|json|sarif] [--exit-code]
+amc review [PR_URL] [--repo PATH] [--backend codex|claude-code|opencode|copilot] [--model MODEL] [--reasoning LEVEL] [--verify-with auto|BACKEND] [--jury [--jury-backends A,B]] [--include GLOB] [--exclude GLOB] [--focus TEXT] [--format markdown|json|sarif] [-o FILE] [--exit-code]
 amc start [--port 8000] [--no-browser]   # amc status / amc stop / amc doctor / amc init [--global]
 ```
 

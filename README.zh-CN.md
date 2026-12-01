@@ -80,8 +80,8 @@ uvx agent-mission-control review --backend codex --reasoning high --verify-with 
 # 或直接运行同快照双模型盲审（2 个不同本地 CLI 并行独立审，仅对 1/2 独有分歧定向冷证伪）
 uvx agent-mission-control review --jury --format json --exit-code
 
-# 或导出 SARIF 2.1.0 报告接入 GitHub Code Scanning / VS Code SARIF Viewer（支持常规、--verify-with 与 --jury）
-uvx agent-mission-control review --jury --format sarif > amc.sarif.json
+# 或原子导出 SARIF 2.1.0 报告接入 GitHub Code Scanning / VS Code SARIF Viewer（支持 --include/--exclude 范围过滤）
+uvx agent-mission-control review --jury --exclude 'dist/**' --format sarif -o amc.sarif.json --exit-code
 
 # 或直接启动本地 Web 工作台（内置 React 静态包，无需 Node.js）
 uvx agent-mission-control start
@@ -192,7 +192,7 @@ cd frontend && npm ci && npx tsc --noEmit && npm test && npm run build
 
 ```bash
 # CLI
-amc review [PR_URL] [--repo PATH] [--backend codex|claude-code|opencode|copilot] [--model MODEL] [--reasoning LEVEL] [--verify-with auto|BACKEND] [--jury [--jury-backends A,B]] [--focus TEXT] [--format markdown|json|sarif] [--exit-code]
+amc review [PR_URL] [--repo PATH] [--backend codex|claude-code|opencode|copilot] [--model MODEL] [--reasoning LEVEL] [--verify-with auto|BACKEND] [--jury [--jury-backends A,B]] [--include GLOB] [--exclude GLOB] [--focus TEXT] [--format markdown|json|sarif] [-o FILE] [--exit-code]
 amc start [--port 8000] [--no-browser]   # amc status / amc stop / amc doctor / amc init [--global]
 ```
 

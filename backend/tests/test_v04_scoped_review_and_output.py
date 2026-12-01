@@ -119,7 +119,11 @@ def test_sdk_merges_repo_excludes_and_explicit_scope(tmp_path, git_repo, isolate
     assert task.review_paths == ['keep.py']
     assert engine._last_excluded_files == ['.amc.yaml', 'deps.lock', 'explicit.py']
     scope = json.loads(engine._artifacts.read_text(task.id, 'context/review_scope.json'))
-    assert scope == {'include_paths': ['*.py'], 'exclude_paths': ['*.lock', 'explicit.py']}
+    assert scope == {
+        'include_paths': ['*.py'],
+        'exclude_paths': ['*.lock', 'explicit.py'],
+        'excluded_files': ['.amc.yaml', 'deps.lock', 'explicit.py'],
+    }
     patch = engine._artifacts.read_text(task.id, 'context/local_diff.patch')
     assert 'keep.py' in patch
     assert 'explicit.py' not in patch and 'deps.lock' not in patch
@@ -429,3 +433,96 @@ def test_cli_review_output_write_error_exits_two(tmp_path, isolated_config, monk
         cli.cmd_review(_cli_args(tmp_path, output=bad_parent / 'report.json', output_format='json'))
     assert exc.value.code == 2
     assert 'Could not write json report' in capsys.readouterr().err
+
+
+def test_path_filter_supports_glob_character_classes():
+    kept, excluded = filter_review_paths(
+        ['src/a.py', 'src/b.py', 'src/c.py', 'src/d/a.py', 'src/1.py'],
+        include_patterns=['src/[ab].py', 'src/[!a-z].py'],
+    )
+    assert kept == ['src/a.py', 'src/b.py', 'src/1.py']
+    assert excluded == ['src/c.py', 'src/d/a.py']
+
+
+def test_scoped_review_does_not_advance_incremental_baseline_or_clear_excluded_findings(
+    tmp_path, git_repo, isolated_config, monkeypatch,
+):
+    import time
+    from app.core.models import ReviewFinding, ReviewResult, ReviewVerdict, TrackedFinding
+    from app.sdk import ReviewEngine
+
+    (git_repo / 'a.py').write_text('a = 1\n', encoding='utf-8')
+    (git_repo / 'b.py').write_text('b = eval("1")\n', encoding='utf-8')
+
+    engine = ReviewEngine(
+        db_path=str(tmp_path / 'amc.db'), runtime_root=str(tmp_path / 'runtime'), backend='opencode',
+    )
+
+    def _fake_start(task_id: str, **_kwargs):
+        task = engine._db.get_task(task_id)
+        assert task is not None
+        if 'b.py' in task.review_paths:
+            res = ReviewResult(
+                verdict=ReviewVerdict.CONCERNS,
+                summary='Unsafe eval in b.py',
+                finding_count=1,
+                findings=[ReviewFinding(
+                    severity='high',
+                    path='b.py',
+                    line=1,
+                    summary='Unsafe eval',
+                    detail='eval executes arbitrary code',
+                )],
+            )
+            now = time.time()
+            engine._db.save_findings([
+                TrackedFinding(
+                    id=f'f_{task_id[:6]}',
+                    task_id=task_id,
+                    fingerprint='fp-eval-b',
+                    severity='high',
+                    path='b.py',
+                    line=1,
+                    title='Unsafe eval',
+                    detail='eval executes arbitrary code',
+                    created_at=now,
+                    updated_at=now,
+                )
+            ], task_id=task_id, synced_round=1)
+        else:
+            res = ReviewResult(verdict=ReviewVerdict.CLEAR, summary='a.py looks clean', findings=[])
+        engine._engine.update_task(task_id, latest_review_result=res)
+
+    monkeypatch.setattr(engine, 'start_review', _fake_start)
+    monkeypatch.setattr(engine, 'wait_for_completion', lambda task_id, **_kwargs: engine._db.get_task(task_id))
+
+    # 1. Full baseline review finds the issue in b.py
+    r1 = engine.review(str(git_repo), base='main', max_rounds=1, incremental=True)
+    assert r1.finding_count == 1
+    assert r1.findings[0].path == 'b.py'
+    t1 = engine._db.get_task(r1.task_id)
+    assert t1 is not None and t1.local_snapshot_sha
+
+    # 2. Scoped review (--include a.py) must NOT reconcile b.py as likely_fixed
+    #    and must NOT advance the incremental baseline for subsequent full reviews.
+    (git_repo / 'a.py').write_text('a = 2\n', encoding='utf-8')
+    r2 = engine.review(str(git_repo), base='main', max_rounds=1, incremental=True, include_paths=['a.py'])
+    assert r2.passed is True
+    assert r2.excluded_files == ['b.py']
+    assert r2.round_plan is not None and r2.round_plan.incremental_active is False
+    assert not any(f.path == 'b.py' for f in r2.likely_fixed_findings)
+
+    # 3. Repo-config exclude (.amc.yaml exclude_paths: ['b.py']) must also skip reconciliation
+    #    and must NOT advance the full-repo incremental baseline.
+    (git_repo / '.amc.yaml').write_text("review:\n  exclude_paths:\n    - 'b.py'\n", encoding='utf-8')
+    (git_repo / 'b.py').write_text('b = eval("2")\n', encoding='utf-8')
+    r3 = engine.review(str(git_repo), base='main', max_rounds=1, incremental=True)
+    assert 'b.py' in r3.excluded_files
+    assert r3.round_plan is not None and r3.round_plan.incremental_active is False
+    assert not any(f.path == 'b.py' for f in r3.likely_fixed_findings)
+
+    # 4. Prior local state for full review must still point at t1 (not scoped t2 or t3)
+    prior_sha, prior_findings = engine._load_prior_local_state(git_repo)
+    assert prior_sha == t1.local_snapshot_sha
+    assert len(prior_findings) == 1
+    assert prior_findings[0].path == 'b.py'

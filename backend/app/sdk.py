@@ -266,11 +266,13 @@ class ReviewEngine:
             task = self._create_pr_task(str(repo), pr_url, review_focus, include_paths, effective_excludes)
         else:
             task = self._create_local_task(str(repo), base, review_focus, context, include_paths, effective_excludes)
-        if include_paths or effective_excludes:
+        if include_paths or effective_excludes or self._last_excluded_files:
             import json
 
             self._artifacts.write_text(task.id, 'context/review_scope.json', json.dumps({
-                'include_paths': include_paths or [], 'exclude_paths': effective_excludes,
+                'include_paths': include_paths or [],
+                'exclude_paths': effective_excludes,
+                'excluded_files': list(self._last_excluded_files),
             }))
         return task
 
@@ -552,8 +554,9 @@ class ReviewEngine:
         previous_sha: str | None = None
         previous_findings: list[StoredFinding] = []
         is_incremental = False
+        has_explicit_scope = bool(include_paths or exclude_paths)
         base_reason = 'pull_request' if pr_url else ('explicit_base' if base else 'auto_detected_branch')
-        if incremental and not pr_url:
+        if incremental and not pr_url and not has_explicit_scope:
             previous_sha, previous_findings = self._load_prior_local_state(repo)
             if previous_sha:
                 is_incremental = True
@@ -583,6 +586,14 @@ class ReviewEngine:
                 error={'code': 'create_failed', 'message': str(exc), 'recoverable': False},
                 excluded_files=list(getattr(self, '_last_excluded_files', [])),
             )
+
+        if self._last_excluded_files:
+            # Never let a repo-config exclude filter cause prior findings in excluded
+            # files to be reconciled as likely_fixed against a full-repo snapshot diff.
+            is_incremental = False
+            previous_sha = None
+            previous_findings = []
+            base_reason = 'pull_request' if pr_url else ('explicit_base' if candidate_base else 'auto_detected_branch')
 
         # Freeze immutable RoundPlan BEFORE dispatching any review round (breaks 1 <-> 5).
         round_plan = RoundPlan(
@@ -1014,6 +1025,21 @@ class ReviewEngine:
             metrics=metrics,
         )
 
+    def _task_was_scoped(self, task_id: str) -> bool:
+        """Return True if ``task_id`` was filtered by include/exclude scope rules."""
+        scope_file = self._artifacts.task_dir(task_id) / 'context' / 'review_scope.json'
+        if not scope_file.is_file():
+            return False
+        try:
+            import json
+
+            data = json.loads(scope_file.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        return bool(data.get('include_paths') or data.get('excluded_files'))
+
     def _load_prior_local_state(self, repo: Path) -> tuple[str | None, list[StoredFinding]]:
         """Read prior local_diff SHA and open findings from SQLite, falling back
         read-only to legacy ``<repo>/.amc/reviews/`` when SQLite has no history
@@ -1026,6 +1052,7 @@ class ReviewEngine:
             if t.source_type == 'local_diff'
             and str(Path(t.repo_path).resolve()) == resolved_repo
             and t.latest_review_result is not None
+            and not self._task_was_scoped(t.id)
         ]
         if local_tasks:
             local_tasks.sort(key=lambda t: (t.updated_at, t.created_at), reverse=True)
