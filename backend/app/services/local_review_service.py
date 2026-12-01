@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 import shutil
 import tempfile
 from pathlib import Path
 
 from app.core.proc import run_git
+
+_SAFE_GIT_FLAGS = ('-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=', '--no-optional-locks')
 
 
 @dataclass(frozen=True)
@@ -19,6 +21,59 @@ class LocalReviewSource:
     description: str
     head_sha: str = ''
     snapshot_sha: str = ''
+    uncovered_submodules: list[str] = field(default_factory=list)
+
+
+def detect_dirty_submodules(repo_path: str) -> list[str]:
+    """Return sorted POSIX paths of initialized git submodules with uncommitted changes.
+
+    Uncommitted edits and untracked files inside a submodule cannot enter the
+    parent repository's ``GIT_INDEX_FILE`` snapshot tree (which only records
+    each submodule's gitlink commit SHA). Detecting them lets Mission Control
+    explicitly flag those paths as uncovered rather than silently omitting them.
+    """
+    repo = Path(repo_path).resolve()
+    # Read staged index entries with NUL separators (covers both HEAD submodules
+    # and newly added/staged submodules) without invoking hooks or writing locks.
+    staged = run_git(repo, [*_SAFE_GIT_FLAGS, 'ls-files', '--stage', '-z'], timeout=15)
+    if staged.returncode != 0 or not staged.stdout:
+        return []
+
+    submodule_paths: list[str] = []
+    for entry in staged.stdout.split('\0'):
+        if not entry or not entry.startswith('160000 '):
+            continue
+        tab_idx = entry.find('\t')
+        if tab_idx < 0:
+            continue
+        sub_rel = entry[tab_idx + 1:]
+        if sub_rel:
+            submodule_paths.append(sub_rel)
+
+    if not submodule_paths:
+        return []
+
+    dirty: list[str] = []
+    for sub_rel in sorted(set(submodule_paths)):
+        sub_dir = (repo / sub_rel).resolve()
+        try:
+            sub_dir.relative_to(repo)
+        except ValueError:
+            continue
+        if not sub_dir.is_dir():
+            continue
+        # Skip uninitialized submodules (empty placeholder directory without .git).
+        if not (sub_dir / '.git').exists():
+            continue
+        status = run_git(
+            sub_dir,
+            [*_SAFE_GIT_FLAGS, 'status', '--porcelain=v1', '--untracked-files=normal', '--ignore-submodules=none'],
+            timeout=15,
+        )
+        # Fail closed: if git status fails or reports changes, mark submodule uncovered.
+        if status.returncode != 0 or (status.stdout or '').strip():
+            dirty.append(Path(sub_rel).as_posix())
+    return dirty
 
 
 def resolve_base_branch(repo_path: str, requested_base: str | None = None) -> str:
@@ -198,6 +253,7 @@ def build_local_review_source(
     head_sha, snapshot_sha, base_branch, changed_files, diff_text = capture_local_snapshot(
         repo_path, base_branch, generated_paths=generated_paths,
     )
+    uncovered_submodules = detect_dirty_submodules(repo_path)
     commits = get_commit_messages(repo_path, base_branch)
 
     intent = ''
@@ -228,4 +284,5 @@ def build_local_review_source(
         description='\n'.join(description_parts),
         head_sha=head_sha,
         snapshot_sha=snapshot_sha,
+        uncovered_submodules=uncovered_submodules,
     )

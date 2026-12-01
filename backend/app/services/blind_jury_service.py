@@ -1101,6 +1101,7 @@ class BlindJuryService:
                     for k, v in ((juror_a, outcome_a.error), (juror_b, outcome_b.error))
                     if v
                 },
+                'uncovered_submodules': list(task.uncovered_submodules),
                 'attestation_summary': att_summary,
                 'findings': [f.model_dump() for f in final_findings],
             }

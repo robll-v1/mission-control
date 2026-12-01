@@ -145,6 +145,7 @@ class Task(BaseModel):
     local_head_sha: str | None = None
     local_snapshot_sha: str | None = None
     review_paths: list[str] = Field(default_factory=list)
+    uncovered_submodules: list[str] = Field(default_factory=list)
     status: TaskStatus = TaskStatus.CREATED
     current_stage: str = 'created'
     branch_name: str | None = None

@@ -182,6 +182,7 @@ def create_task(
             review_focus=review_focus,
             pr_base_ref=local.base_branch,
             review_paths=local.changed_files,
+            uncovered_submodules=local.uncovered_submodules,
             local_head_sha=local.head_sha,
             local_snapshot_sha=local.snapshot_sha,
         )
@@ -193,6 +194,7 @@ def create_task(
                 'base_branch': local.base_branch,
                 'artifact_paths': [diff_path],
                 'changed_files': len(local.changed_files),
+                'uncovered_submodules': local.uncovered_submodules,
                 'diff_size_bytes': len(local.diff_text.encode('utf-8')),
             },
         )

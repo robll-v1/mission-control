@@ -168,6 +168,7 @@ class ContextCompiler:
                 'head_ref': task.pr_head_ref,
                 'head_sha': task.pr_head_sha,
                 'changed_files': task.review_paths,
+                'uncovered_submodules': list(task.uncovered_submodules),
                 'file_patches': review_context.get('file_patches', []),
                 'review_count': review_context.get('review_count', 0),
                 'comment_count': review_context.get('comment_count', 0),
@@ -863,6 +864,17 @@ class ContextCompiler:
             f'- Title: {task["title"]}',
             f'- PR URL: {task.get("source_url") or "(none)"}',
             f'- Repository: {review.get("owner") or ""}/{review.get("repo") or ""}',
+        ]
+        uncovered_submodules = review.get('uncovered_submodules') or []
+        if uncovered_submodules:
+            lines.extend([
+                '',
+                '## Coverage Warning (Uncovered Submodules)',
+                'The following git submodules contain uncommitted changes in the local working tree that are NOT included in the parent snapshot commit or diff:',
+                *(f'- `{sub}` (uncommitted submodule changes excluded from review snapshot)' for sub in uncovered_submodules),
+                'Do not assume these submodules are clean or already reviewed.',
+            ])
+        lines.extend([
             f'- PR Number: #{review.get("pr_number") or "?"}',
             f'- Backend: {task["backend"]}',
             '',
@@ -871,7 +883,7 @@ class ContextCompiler:
             '- Service startup: disabled by default',
             '- Build/test execution: disabled by default',
             '',
-        ]
+        ])
         review_focus = str(task.get('review_focus') or '').strip()
         if review_focus:
             lines.extend([
