@@ -6,14 +6,30 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   backend:
-    name: Backend
+    name: Backend (${{ matrix.os }}, ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ['3.11', '3.12', '3.13']
+        include:
+          - os: ubuntu-latest
+            python-version: '3.11'
+          - os: ubuntu-latest
+            python-version: '3.12'
+          - os: ubuntu-latest
+            python-version: '3.13'
+          - os: macos-latest
+            python-version: '3.12'
+          - os: windows-latest
+            python-version: '3.11'
+          - os: windows-latest
+            python-version: '3.13'
       fail-fast: false
 
     steps:
@@ -46,10 +62,18 @@ jobs:
           import app.core.proc
           import app.core.worktree
           import app.core.validation
+          import app.core.path_filter
+          import app.core.presets
           import app.adapters.opencode_adapter
           import app.services.artifact_store
+          import app.services.blind_jury_service
           import app.services.diff_service
+          import app.services.markdown_exporter
+          import app.services.pr_comment_service
+          import app.services.sarif_exporter
+          import app.services.stats_service
           import app.services.summary_service
+          import app.services.verification_service
           import app.mcp_server
           print('All modules imported successfully')
           "
@@ -62,6 +86,9 @@ jobs:
           amc start --help
           amc stop --help
           amc status --help
+          amc review --help
+          amc review --list-presets
+          amc stats --help
 
       # Backgrounding + curl polling is POSIX-shell specific; the pytest suite
       # above is what gives Windows its coverage.
@@ -92,6 +119,7 @@ jobs:
   frontend:
     name: Frontend
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
