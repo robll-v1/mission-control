@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import time
 import uuid
+
+_sleep = time.sleep
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
@@ -460,7 +462,7 @@ class ReviewEngine:
             task = ReviewResultService.backfill_task(db=self._db, task=task)
             if task.status in terminal_states and not self._execution.is_active(task_id):
                 return task
-            time.sleep(poll_interval)
+            _sleep(poll_interval)
 
         raise TimeoutError(f'Task {task_id} did not complete within {timeout_sec}s')
 

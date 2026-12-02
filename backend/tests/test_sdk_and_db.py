@@ -250,7 +250,7 @@ def test_wait_for_completion_waits_for_worker_cleanup(tmp_path, isolated_config,
         with engine._execution._lock:
             engine._execution._active.pop(task.id, None)
 
-    monkeypatch.setattr('app.sdk.time.sleep', finish_worker)
+    monkeypatch.setattr('app.sdk._sleep', finish_worker)
 
     completed = engine.wait_for_completion(task.id, timeout_sec=1, poll_interval=0.001)
 
