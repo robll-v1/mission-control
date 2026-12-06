@@ -1506,7 +1506,20 @@ def _prompt_input(question: str, default: str = '') -> str:
 
 
 def cmd_init(args: argparse.Namespace) -> None:
-    """Interactive setup: generates config file."""
+    """Set up AMC config or generate a GitHub Actions workflow."""
+    if getattr(args, 'ci', False):
+        from app.services.ci_workflow import write_ci_workflow
+
+        output_path = Path(args.ci_output).expanduser()
+        if not output_path.is_absolute():
+            output_path = Path.cwd() / output_path
+        try:
+            write_ci_workflow(output_path, force=args.force)
+        except OSError as exc:
+            _fail(str(exc))
+        print(f'Created GitHub Actions workflow at {output_path}')
+        return
+
     is_global = getattr(args, 'global_config', False)
 
     if is_global:
@@ -2519,6 +2532,40 @@ def cmd_stats(args: argparse.Namespace) -> None:
         print(render_stats_markdown(stats), end='')
 
 
+# ── hook command ──────────────────────────────────────────────────────
+
+def cmd_hook(args: argparse.Namespace) -> None:
+    from app.services import hook_service
+
+    try:
+        repo = args.repo
+        if args.hook_action == 'install':
+            result = hook_service.install_pre_push_hook(
+                repo, backend=args.backend, preset=args.preset, jury=args.jury,
+                verify_with=args.verify_with, base=args.base, timeout=args.timeout,
+            )
+        elif args.hook_action == 'uninstall':
+            result = hook_service.uninstall_pre_push_hook(repo)
+        else:
+            result = hook_service.get_hook_status(repo)
+    except (OSError, ValueError) as exc:
+        if args.json:
+            _print_json({'ok': False, 'error': str(exc)})
+            sys.exit(1)
+        _fail(str(exc))
+    if args.json:
+        _print_json(result)
+        return
+    state = 'installed' if result.get('installed') else 'not installed'
+    if args.hook_action == 'uninstall' and result.get('restored_previous'):
+        state = 'previous hook restored'
+    print(f'AMC pre-push hook {state}: {result["hook_path"]}')
+    if result.get('chained_previous'):
+        print('Chains the saved pre-push.amc-prev hook.')
+    if result.get('options'):
+        print(f'Options: {json.dumps(result["options"], ensure_ascii=False)}')
+
+
 # ── main ──────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -2539,9 +2586,30 @@ def main() -> None:
     sub.add_parser('status', help='Show service status')
 
     # init subcommand
-    init_p = sub.add_parser('init', help='Interactive setup (generates .amc.yaml)')
-    init_p.add_argument('--global', dest='global_config', action='store_true',
+    init_p = sub.add_parser('init', help='Set up AMC config or generate a CI workflow')
+    init_mode = init_p.add_mutually_exclusive_group()
+    init_mode.add_argument('--global', dest='global_config', action='store_true',
                         help='Write to the user-wide config (~/.config/amc/config.yaml or %%APPDATA%%\\amc\\config.yaml on Windows)')
+    init_p.add_argument('--ci-output', default='.github/workflows/amc-review.yml', metavar='PATH',
+                        help='Workflow output path (default: .github/workflows/amc-review.yml)')
+    init_p.add_argument('--force', action='store_true', help='Overwrite an existing CI workflow')
+    init_mode.add_argument('--ci', action='store_true', help='Generate a GitHub Actions review workflow')
+
+    hook_p = sub.add_parser('hook', help='Manage the Git pre-push review hook')
+    hook_actions = hook_p.add_subparsers(dest='hook_action', required=True)
+    hook_install = hook_actions.add_parser('install', help='Install or update the pre-push review hook')
+    hook_install.add_argument('--repo', default='.', metavar='PATH')
+    hook_install.add_argument('--backend')
+    hook_install.add_argument('--preset')
+    hook_install.add_argument('--jury', action='store_true')
+    hook_install.add_argument('--verify-with')
+    hook_install.add_argument('--base')
+    hook_install.add_argument('--timeout', type=int)
+    hook_install.add_argument('--json', action='store_true')
+    for action in ('uninstall', 'status'):
+        hook_command = hook_actions.add_parser(action, help=f'{action.capitalize()} the pre-push review hook')
+        hook_command.add_argument('--repo', default='.', metavar='PATH')
+        hook_command.add_argument('--json', action='store_true')
 
     # review subcommand
     review_p = sub.add_parser('review', help='Run code review (no server needed)')
@@ -2605,6 +2673,7 @@ def main() -> None:
         'stop': cmd_stop,
         'status': cmd_status,
         'init': cmd_init,
+        'hook': cmd_hook,
         'review': cmd_review,
         'doctor': cmd_doctor,
         'mcp': cmd_mcp,
