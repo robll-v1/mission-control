@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections import defaultdict, deque
 
 _sleep = time.sleep
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterator
 
@@ -22,6 +23,7 @@ from app.adapters import get_adapter, AVAILABLE_BACKENDS
 from app.core.context_compiler import ContextCompiler
 from app.core.config import UNSET, _UnsetType, load_repo_config, resolve_backend_config
 from app.core.path_filter import filter_review_paths
+from app.core.policy import SuppressionRule, evaluate_policy, load_effective_fail_on, load_suppression_rules
 from app.core.presets import resolve_preset, merge_preset_options
 from app.core.db import Database
 from app.core.execution import ExecutionService
@@ -107,6 +109,41 @@ class ReviewReport:
     continuation: ContinuationDecision | None = None
     uncovered_submodules: list[str] = field(default_factory=list)
     excluded_files: list[str] = field(default_factory=list)
+    policy: dict | None = None
+
+
+def _finding_key(finding: ReviewFinding | StoredFinding) -> tuple[str, str, str, str, int | None]:
+    return finding.path or '', finding.category, finding.summary, finding.severity, finding.line
+
+
+def _apply_review_policy(
+    report: ReviewReport,
+    *,
+    fail_on: str | None,
+    fail_on_new: bool,
+    suppression_rules: list[SuppressionRule],
+) -> ReviewReport:
+    # A fingerprint can cover several occurrences on different lines.
+    statuses = defaultdict(deque)
+    for status in report.finding_statuses:
+        statuses[_finding_key(status.finding)].append(status.status)
+    findings = []
+    for finding in report.findings:
+        matching = statuses.get(_finding_key(finding))
+        findings.append({**finding.model_dump(), 'status': matching.popleft()} if matching else finding)
+    findings.extend({**asdict(finding), 'status': 'unverified'} for finding in report.unverified_findings)
+    policy = evaluate_policy(
+        findings,
+        fail_on=fail_on,
+        fail_on_new=fail_on_new,
+        suppression_rules=suppression_rules,
+        verdict=report.verdict,
+        has_error=report.error is not None,
+    )
+    report.policy = policy.to_dict()
+    if fail_on is not None or fail_on_new or policy.suppressed_findings:
+        report.passed = policy.gate_passed
+    return report
 
 
 class ReviewEngine:
@@ -560,10 +597,21 @@ class ReviewEngine:
         include_paths: list[str] | None = None,
         exclude_paths: list[str] | None = None,
         preset: str | None = None,
+        fail_on: str | None = None,
+        fail_on_new: bool = False,
     ) -> ReviewReport:
         """One-shot review: freeze RoundPlan → execute → reconcile disposition → evaluate continuation."""
         start_time = time.time()
         repo = Path(repo_path).resolve()
+
+        def finish_report(**fields) -> ReviewReport:
+            return _apply_review_policy(
+                ReviewReport(**fields),
+                fail_on=load_effective_fail_on(str(repo), cli_fail_on=fail_on),
+                fail_on_new=fail_on_new,
+                suppression_rules=load_suppression_rules(str(repo)),
+            )
+
         resolved = self._resolve_review_config(str(repo))
         self.backend_name = str(resolved['backend'])
         self.model = resolved['model']
@@ -599,7 +647,7 @@ class ReviewEngine:
                 preset=preset,
             )
         except Exception as exc:
-            return ReviewReport(
+            return finish_report(
                 task_id='',
                 verdict=ReviewVerdict.FAILED,
                 passed=False,
@@ -652,7 +700,7 @@ class ReviewEngine:
                 rounds_executed += 1
             except TimeoutError:
                 self.abort(task.id)
-                return ReviewReport(
+                return finish_report(
                     task_id=task.id,
                     verdict=ReviewVerdict.FAILED,
                     passed=False,
@@ -663,7 +711,7 @@ class ReviewEngine:
                     excluded_files=list(self._last_excluded_files),
                 )
             except Exception as exc:
-                return ReviewReport(
+                return finish_report(
                     task_id=task.id,
                     verdict=ReviewVerdict.FAILED,
                     passed=False,
@@ -714,12 +762,13 @@ class ReviewEngine:
                     line=rf.line,
                     summary=rf.summary,
                     fingerprint=fp,
+                    category=rf.category,
                 )
                 if key not in seen_keys:
                     seen_keys.add(key)
                     next_prior.append(sf)
             for uf in disposition.unverified_findings:
-                uf_fp = uf.fingerprint or compute_fingerprint(uf.path, '', uf.summary)
+                uf_fp = uf.fingerprint or compute_fingerprint(uf.path, uf.category, uf.summary)
                 uf_key = (uf_fp, uf.line if (uf.line is not None and uf.line > 0) else None)
                 if uf_key not in seen_keys:
                     seen_keys.add(uf_key)
@@ -732,7 +781,7 @@ class ReviewEngine:
         if result is None:
             result = self.get_result(task.id)
         if result is None:
-            return ReviewReport(
+            return finish_report(
                 task_id=task.id,
                 verdict=ReviewVerdict.INCONCLUSIVE,
                 passed=False,
@@ -798,7 +847,7 @@ class ReviewEngine:
             likely_fixed_findings=likely_fixed_findings,
         )
 
-        return ReviewReport(
+        return finish_report(
             task_id=task.id,
             verdict=report_verdict,
             passed=report_passed,
@@ -1121,6 +1170,7 @@ class ReviewEngine:
                     line=f.line,
                     summary=f.title,
                     fingerprint=f.fingerprint,
+                    category=f.category,
                 )
                 for f in tracked
             ]
@@ -1190,8 +1240,8 @@ class ReviewEngine:
                             updated_at=now,
                         )
                     )
-            for idx, retained in enumerate(retained_findings):
-                fp = compute_fingerprint(retained.path, '', retained.summary)
+            for retained in retained_findings:
+                fp = retained.fingerprint or compute_fingerprint(retained.path, retained.category, retained.summary)
                 if fp in used_fps:
                     continue
                 used_fps.add(fp)
@@ -1199,7 +1249,7 @@ class ReviewEngine:
                     TrackedFinding(
                         task_id=task.id,
                         fingerprint=fp,
-                        category='',
+                        category=retained.category,
                         severity=retained.severity,
                         path=normalize_finding_path(retained.path),
                         line=retained.line if (retained.line is not None and retained.line > 0) else None,
@@ -1214,8 +1264,8 @@ class ReviewEngine:
                         updated_at=now,
                     )
                 )
-            for idx, fixed in enumerate(likely_fixed_findings or []):
-                fp = compute_fingerprint(fixed.path, '', fixed.summary)
+            for fixed in likely_fixed_findings or []:
+                fp = fixed.fingerprint or compute_fingerprint(fixed.path, fixed.category, fixed.summary)
                 if fp in used_fps:
                     continue
                 used_fps.add(fp)
@@ -1223,7 +1273,7 @@ class ReviewEngine:
                     TrackedFinding(
                         task_id=task.id,
                         fingerprint=fp,
-                        category='',
+                        category=fixed.category,
                         severity=fixed.severity,
                         path=normalize_finding_path(fixed.path),
                         line=fixed.line if (fixed.line is not None and fixed.line > 0) else None,
