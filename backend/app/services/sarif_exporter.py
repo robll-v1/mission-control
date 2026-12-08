@@ -125,6 +125,46 @@ def _get_field(obj: Any, name: str, default: Any = None) -> Any:
     return getattr(obj, name, default)
 
 
+def _policy_suppression_index(policy: Any) -> dict[str, list[dict[str, Any]]]:
+    by_fingerprint: dict[str, list[dict[str, Any]]] = {}
+    if isinstance(policy, dict):
+        for detail in policy.get('suppressed_details') or []:
+            if isinstance(detail, dict) and isinstance(detail.get('fingerprint'), str):
+                by_fingerprint.setdefault(detail['fingerprint'], []).append(detail)
+    return by_fingerprint
+
+
+def _policy_suppression(details: list[dict[str, Any]], finding: Any) -> dict[str, str] | None:
+    values = {
+        'path': str(_get_field(finding, 'path') or ''),
+        'category': str(_get_field(finding, 'category') or ''),
+        'severity': _normalize_severity(_get_field(finding, 'severity') or 'info'),
+        'summary': str(_get_field(finding, 'summary') or _get_field(finding, 'title') or ''),
+        'line': _get_field(finding, 'line'),
+    }
+    for detail in details:
+        if any(key in detail and detail[key] != value for key, value in values.items()):
+            continue
+        return {
+            'kind': 'inSource',
+            'status': 'accepted',
+            'justification': str(detail.get('reason') or f"Suppressed by {detail.get('source', 'repo')} policy"),
+        }
+    return None
+
+
+def _reviewer_suppression(finding: Any) -> dict[str, str] | None:
+    raw_status = _get_field(finding, 'user_status')
+    status = str(getattr(raw_status, 'value', raw_status) or '')
+    if status in {'dismissed', 'resolved'}:
+        return {
+            'kind': 'external',
+            'status': 'accepted',
+            'justification': f'{status.capitalize()} by reviewer in Mission Control',
+        }
+    return None
+
+
 def _register_rule(rules: dict[str, dict[str, Any]], *, category: str, level: str) -> str:
     rule_id = f'amc/{category}'
     existing = rules.get(rule_id)
@@ -308,6 +348,8 @@ def report_to_sarif(
     error = getattr(report, 'error', None)
     execution_ok = error is None and verdict != 'failed'
     uncovered = list(getattr(report, 'uncovered_submodules', None) or [])
+    policy = getattr(report, 'policy', None)
+    suppressed_by_fp = _policy_suppression_index(policy)
 
     # Index tracked findings by fingerprint so we can attach exact falsification attestations.
     tracked_by_fp: dict[str, Any] = {}
@@ -378,6 +420,13 @@ def report_to_sarif(
         locations = _build_location(raw_path, raw_line, repo_root=repo_root)
         if locations:
             result_entry['locations'] = locations
+        reviewer_suppression = _reviewer_suppression(finding) or _reviewer_suppression(matched_tf)
+        if reviewer_suppression:
+            result_entry['suppressions'] = [reviewer_suppression]
+        if fp in suppressed_by_fp:
+            policy_suppression = _policy_suppression(suppressed_by_fp[fp], finding)
+            if policy_suppression:
+                result_entry.setdefault('suppressions', []).append(policy_suppression)
         results.append(result_entry)
 
     exec_notifications: list[dict[str, Any]] = []
@@ -412,6 +461,8 @@ def report_to_sarif(
     run_props: dict[str, Any] = {'verdict': verdict, 'passed': bool(getattr(report, 'passed', False))}
     if uncovered:
         run_props['uncoveredSubmodules'] = uncovered
+    if policy is not None:
+        run_props['policy'] = policy
 
     return _sarif_envelope(
         tool_version=tool_version,
@@ -437,6 +488,8 @@ def jury_result_to_sarif(
     passed = bool(jury_res.get('passed'))
     jurors = [str(j) for j in (jury_res.get('jurors') or [])]
     uncovered = [str(s) for s in (jury_res.get('uncovered_submodules') or [])]
+    policy = jury_res.get('policy')
+    suppressed_by_fp = _policy_suppression_index(policy)
 
     rules: dict[str, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
@@ -450,7 +503,7 @@ def jury_result_to_sarif(
 
         raw_path = _get_field(finding, 'path', '')
         raw_line = _get_field(finding, 'line', None)
-        summary = str(_get_field(finding, 'title', '') or _get_field(finding, 'summary', '') or '')
+        summary = str(_get_field(finding, 'summary', '') or _get_field(finding, 'title', '') or '')
         detail = str(_get_field(finding, 'detail', '') or '')
         fp = str(_get_field(finding, 'fingerprint', '') or '') or compute_fingerprint(
             str(raw_path or ''),
@@ -476,6 +529,13 @@ def jury_result_to_sarif(
         locations = _build_location(raw_path, raw_line, repo_root=repo_root)
         if locations:
             result_entry['locations'] = locations
+        reviewer_suppression = _reviewer_suppression(finding)
+        if reviewer_suppression:
+            result_entry['suppressions'] = [reviewer_suppression]
+        if fp in suppressed_by_fp:
+            policy_suppression = _policy_suppression(suppressed_by_fp[fp], finding)
+            if policy_suppression:
+                result_entry.setdefault('suppressions', []).append(policy_suppression)
         results.append(result_entry)
 
     exec_notifications: list[dict[str, Any]] = []
@@ -516,6 +576,8 @@ def jury_result_to_sarif(
     }
     if uncovered:
         run_props['uncoveredSubmodules'] = uncovered
+    if policy is not None:
+        run_props['policy'] = policy
 
     return _sarif_envelope(
         tool_version=tool_version,
@@ -636,19 +698,9 @@ def task_to_sarif(task: Any, tracked_findings: list[Any], *, tool_version: str |
             'partialFingerprints': {'amcFingerprint/v1': fp},
             'properties': props,
         }
-        user_status_raw = _get_field(finding, 'user_status')
-        user_status = str(getattr(user_status_raw, 'value', user_status_raw) or '')
-        if user_status in {'dismissed', 'resolved'}:
-            justification = (
-                'Resolved by reviewer in Mission Control'
-                if user_status == 'resolved'
-                else 'Dismissed by reviewer in Mission Control'
-            )
-            entry['suppressions'] = [{
-                'kind': 'external',
-                'status': 'accepted',
-                'justification': justification,
-            }]
+        reviewer_suppression = _reviewer_suppression(finding)
+        if reviewer_suppression:
+            entry['suppressions'] = [reviewer_suppression]
         locations = _build_location(raw_path, _get_field(finding, 'line'), repo_root=repo_root)
         if locations:
             entry['locations'] = locations

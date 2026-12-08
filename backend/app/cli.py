@@ -2000,6 +2000,7 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
 
         if is_jury:
             from app.adapters import AVAILABLE_BACKENDS, get_adapter
+            from app.core.policy import evaluate_policy, load_effective_fail_on, load_suppression_rules
             from app.services.blind_jury_service import BlindJuryService
 
             raw_jb = (getattr(args, 'jury_backends', None) or '').strip()
@@ -2036,6 +2037,16 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
                 timeout_sec=timeout,
             )
             jury_res['excluded_files'] = list(getattr(engine, '_last_excluded_files', []))
+            jury_policy = evaluate_policy(
+                jury_res.get('findings') or [],
+                fail_on=load_effective_fail_on(repo_path, cli_fail_on=getattr(args, 'fail_on', None)),
+                fail_on_new=bool(getattr(args, 'fail_on_new', False)),
+                suppression_rules=load_suppression_rules(repo_path),
+                verdict=jury_res.get('verdict'),
+                has_error=not jury_res.get('ok') or bool(jury_res.get('error')),
+            )
+            jury_res['policy'] = jury_policy.to_dict()
+            jury_res['passed'] = jury_policy.gate_passed
             pr_comment_result: dict | None = None
             if post_comment and jury_res.get('ok'):
                 from app.services.pr_comment_service import publish_pr_comment, render_review_comment
@@ -2073,6 +2084,7 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
                     print(f'   Jurors: {", ".join(jury_res.get("jurors") or [])}')
                     if jury_res.get('summary'):
                         print(f'   {jury_res["summary"]}')
+                    _print_policy_summary(jury_res['policy'])
                     if jury_res.get('excluded_files'):
                         print(f'   Excluded {len(jury_res["excluded_files"])} file(s) by scope filter')
                     uncovered_jury_subs = jury_res.get('uncovered_submodules') or []
@@ -2092,7 +2104,7 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
                     sys.stdout.write(buffer.getvalue())
             if not jury_res.get('ok'):
                 sys.exit(2)
-            if args.exit_code and not jury_res.get('passed'):
+            if args.exit_code and not jury_policy.gate_passed:
                 sys.exit(1)
             sys.exit(0)
 
@@ -2107,6 +2119,8 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
             include_paths=getattr(args, 'include_paths', None),
             exclude_paths=getattr(args, 'exclude_paths', None),
             preset=getattr(args, 'preset', None),
+            fail_on=getattr(args, 'fail_on', None),
+            fail_on_new=bool(getattr(args, 'fail_on_new', False)),
         )
     except KeyboardInterrupt:
         _eprint(f'\n{_SYM_FAIL} Review interrupted.')
@@ -2248,6 +2262,15 @@ def cmd_review(args: argparse.Namespace) -> None:
         _REVIEW_OUTPUT_PATH = None
 
 
+def _print_policy_summary(policy: dict | None) -> None:
+    if not policy:
+        return
+    suppressed = policy['suppressed_count']
+    if policy['fail_on'] is not None or policy['fail_on_new'] or suppressed:
+        gate = 'pass' if policy['gate_passed'] else 'fail'
+        print(f'Gate: {gate} | Suppressed: {suppressed}')
+
+
 def _report_to_json(report, *, verification: dict | None = None) -> dict:
     """Convert ReviewReport to JSON-serializable dict."""
     verdict = str(report.verdict.value) if hasattr(report.verdict, 'value') else str(report.verdict)
@@ -2275,6 +2298,8 @@ def _report_to_json(report, *, verification: dict | None = None) -> dict:
         'duration_sec': report.duration_sec,
         'can_continue': report.can_continue,
     }
+    if getattr(report, 'policy', None) is not None:
+        output['policy'] = report.policy
     if getattr(report, 'metrics', None):
         output['metrics'] = report.metrics
     if getattr(report, 'excluded_files', None):
@@ -2349,6 +2374,7 @@ def _print_review_markdown(report, *, verification: dict | None = None) -> None:
     marker = _SYM_OK if report.passed else _SYM_FAIL
     print(f'{marker} Verdict: {report.verdict}')
     print(f'   Rounds: {report.rounds_executed} | Duration: {report.duration_sec:.1f}s')
+    _print_policy_summary(getattr(report, 'policy', None))
     excluded_files = getattr(report, 'excluded_files', None) or []
     if excluded_files:
         print(f'   Excluded {len(excluded_files)} file(s) by scope filter')
@@ -2569,6 +2595,8 @@ def cmd_hook(args: argparse.Namespace) -> None:
 # ── main ──────────────────────────────────────────────────────────────
 
 def main() -> None:
+    from app.core.policy import VALID_FAIL_ON
+
     parser = argparse.ArgumentParser(
         prog='amc',
         description='Mission Control — PR Review Console',
@@ -2635,7 +2663,11 @@ def main() -> None:
     review_p.add_argument('--timeout', type=int, default=600,
                           help='Positive integer, per-round timeout in seconds (default: 600)')
     review_p.add_argument('--exit-code', action='store_true',
-                          help='Exit 1 if review has concerns; setup/runtime errors exit 2')
+                          help='Exit 1 if the review gate fails; setup/runtime errors exit 2')
+    review_p.add_argument('--fail-on', choices=VALID_FAIL_ON, default=None,
+                          help='Fail when an unsuppressed finding meets this severity threshold')
+    review_p.add_argument('--fail-on-new', action='store_true',
+                          help='Apply the failure gate only to new findings')
     review_p.add_argument('--no-incremental', action='store_true', help='Review all current changes and replace prior findings')
     review_p.add_argument('--verify-with', default=None,
                           help='Run 1-pass Cold Falsification on reported findings using a second local CLI (auto, codex, claude-code, opencode, copilot)')

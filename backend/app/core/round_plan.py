@@ -15,12 +15,13 @@ Zero database, subprocess, HTTP, or MCP dependencies.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from app.core.finding_tracker import (
     DiffRevisionState,
     _line_touches_hunks,
+    compute_fingerprint,
     normalize_finding_path,
 )
 from app.core.models import ReviewResult, ReviewVerdict
@@ -164,11 +165,19 @@ def compute_round_disposition(
                 path=f.path or '',
                 line=f.line,
                 summary=f.summary,
+                fingerprint=compute_fingerprint(f.path, f.category, f.summary),
+                category=f.category,
             )
             for f in raw_result.findings
         ]
         store = object.__new__(ReviewHistoryStore)
-        comparison = store.compare_findings(new_stored, previous_findings=list(previous_findings))
+        # The legacy history store used severity|path|summary as its fingerprint.
+        prior_stored = [
+            replace(f, fingerprint=compute_fingerprint(f.path, f.category, f.summary))
+            if not f.fingerprint or '|' in f.fingerprint else f
+            for f in previous_findings
+        ]
+        comparison = store.compare_findings(new_stored, previous_findings=prior_stored)
         new_list = list(comparison['new'])
         persistent_list = list(comparison['persistent'])
 

@@ -22,6 +22,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     'review': {
         'exclude_paths': [],
         'presets': {},
+        'fail_on': None,
+        'suppress': [],
     },
     'backend': {
         'default': 'opencode',
@@ -161,6 +163,12 @@ def load_global_config(*, strict: bool = False) -> dict[str, Any]:
     return _load_yaml_file(path, strict=strict)
 
 
+def load_project_config(repo_path: str) -> dict[str, Any]:
+    """Load the unmerged, untrusted project config layer."""
+    path = Path(repo_path) / '.amc.yaml'
+    return _load_yaml_file(path) if path.exists() else {}
+
+
 def load_repo_config(repo_path: str) -> dict[str, Any]:
     """Load merged config: DEFAULT < global < project .amc.yaml."""
     # Layer 1: defaults
@@ -172,27 +180,25 @@ def load_repo_config(repo_path: str) -> dict[str, Any]:
         merged = _deep_merge(merged, _without_unset_backend_values(global_cfg))
 
     # Layer 3: project-level .amc.yaml
-    config_path = Path(repo_path) / '.amc.yaml'
-    if config_path.exists():
-        project_cfg = _load_yaml_file(config_path)
-        if project_cfg:
-            # Repository config is untrusted. It may select a model, but must
-            # never control or erase the Direct API destination or credentials.
-            backend = project_cfg.get('backend')
-            if 'backend' in project_cfg and not isinstance(backend, dict):
-                project_cfg = copy.deepcopy(project_cfg)
-                project_cfg.pop('backend', None)
-            elif isinstance(backend, dict) and 'direct_api' in backend:
-                direct_api = backend.get('direct_api')
-                project_cfg = copy.deepcopy(project_cfg)
-                if isinstance(direct_api, dict):
-                    project_cfg['backend']['direct_api'] = {
-                        key: value for key, value in direct_api.items()
-                        if key not in {'base_url', 'api_key', 'api_key_env', 'headers', 'wire_api'}
-                    }
-                else:
-                    project_cfg['backend'].pop('direct_api', None)
-            merged = _deep_merge(merged, _without_unset_backend_values(project_cfg))
+    project_cfg = load_project_config(repo_path)
+    if project_cfg:
+        # Repository config is untrusted. It may select a model, but must
+        # never control or erase the Direct API destination or credentials.
+        backend = project_cfg.get('backend')
+        if 'backend' in project_cfg and not isinstance(backend, dict):
+            project_cfg = copy.deepcopy(project_cfg)
+            project_cfg.pop('backend', None)
+        elif isinstance(backend, dict) and 'direct_api' in backend:
+            direct_api = backend.get('direct_api')
+            project_cfg = copy.deepcopy(project_cfg)
+            if isinstance(direct_api, dict):
+                project_cfg['backend']['direct_api'] = {
+                    key: value for key, value in direct_api.items()
+                    if key not in {'base_url', 'api_key', 'api_key_env', 'headers', 'wire_api'}
+                }
+            else:
+                project_cfg['backend'].pop('direct_api', None)
+        merged = _deep_merge(merged, _without_unset_backend_values(project_cfg))
 
     return merged
 

@@ -28,6 +28,7 @@ class StoredFinding:
     line: int | None = None
     summary: str = ''
     fingerprint: str = ''  # computed for dedup
+    category: str = ''
 
     def compute_fingerprint(self) -> str:
         """Generate fingerprint for fuzzy matching."""
@@ -196,11 +197,10 @@ class ReviewHistoryStore:
         if previous_findings is None:
             previous_findings = self.get_previous_findings(mode=mode)
 
-        # Compute fingerprints
-        for f in new_findings:
-            f.compute_fingerprint()
-        for f in previous_findings:
-            f.compute_fingerprint()
+        # Findings from the tracker already carry their canonical fingerprint.
+        for finding in (*new_findings, *previous_findings):
+            if not finding.fingerprint:
+                finding.compute_fingerprint()
 
         result: dict[str, list[FindingStatus]] = {
             'new': [],
@@ -397,6 +397,7 @@ class ReviewHistoryStore:
                     'line': f.line,
                     'summary': f.summary,
                     'fingerprint': f.fingerprint,
+                    **({'category': f.category} if f.category else {}),
                 }
                 for f in record.findings
             ],
@@ -412,6 +413,7 @@ class ReviewHistoryStore:
                 line=f.get('line'),
                 summary=f.get('summary', ''),
                 fingerprint=f.get('fingerprint', ''),
+                category=f.get('category', ''),
             )
             for f in d.get('findings', [])
         ]
