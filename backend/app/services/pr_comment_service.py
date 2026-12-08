@@ -222,6 +222,27 @@ def publish_pr_comment(pr_url: str, body: str, *, dry_run: bool = False, run_cmd
                 if isinstance(c.get('user'), dict)
                 and str(c['user'].get('login') or '').strip().lower() == viewer_login
             ]
+        elif all(isinstance(c.get('node_id'), str) and c['node_id'] for c in matches):
+            # GitHub Actions installation tokens can verify comment ownership
+            # through GraphQL when the authenticated-user endpoint is unavailable.
+            query = (
+                'query($ids:[ID!]!){nodes(ids:$ids){... on IssueComment '
+                '{id viewerDidAuthor}}}'
+            )
+            try:
+                response = runner(
+                    ['gh', 'api', 'graphql', '--input', '-'],
+                    input=json.dumps({'query': query, 'variables': {'ids': [c['node_id'] for c in matches]}}),
+                )
+                data = _json_result(response, 'comment ownership lookup')
+                nodes = data.get('data', {}).get('nodes', []) if isinstance(data, dict) else []
+                authored_ids = {
+                    node.get('id') for node in nodes
+                    if isinstance(node, dict) and node.get('viewerDidAuthor') is True
+                }
+                matches = [c for c in matches if c['node_id'] in authored_ids]
+            except Exception:
+                matches = []
         else:
             matches = [c for c in matches if not (isinstance(c.get('user'), dict) and c['user'].get('login'))]
     existing = max(matches, key=lambda c: int(c.get('id') or 0)) if matches else None

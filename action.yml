@@ -1,0 +1,149 @@
+name: Agent Mission Control Review
+description: Review pull requests with Agent Mission Control and emit SARIF findings.
+author: robll-v1
+inputs:
+  version:
+    description: AMC package version or latest
+    required: false
+    default: latest
+  backend:
+    description: Installed agent backend
+    required: false
+    default: codex
+  preset:
+    description: Review preset
+    required: false
+  jury:
+    description: Run blind dual review
+    required: false
+    default: 'false'
+  include-paths:
+    description: Newline-separated include globs
+    required: false
+  exclude-paths:
+    description: Newline-separated exclude globs
+    required: false
+  format:
+    description: Report format
+    required: false
+    default: sarif
+  output:
+    description: Report output path
+    required: false
+    default: amc.sarif.json
+  post-comment:
+    description: Update the sticky PR summary comment
+    required: false
+    default: 'true'
+  dry-run:
+    description: Render but do not publish the PR comment
+    required: false
+    default: 'false'
+  exit-code:
+    description: Return a failing step when review finds concerns
+    required: false
+    default: 'true'
+  timeout:
+    description: Review timeout in seconds
+    required: false
+    default: '600'
+  repo:
+    description: Repository path
+    required: false
+    default: .
+outputs:
+  report-path:
+    description: Path to the generated report
+    value: ${{ steps.review.outputs.report-path }}
+  exit-code:
+    description: AMC review process exit code
+    value: ${{ steps.review.outputs.exit-code }}
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: Install Agent Mission Control
+      shell: bash
+      env:
+        AMC_VERSION: ${{ inputs.version }}
+      run: |
+        package=agent-mission-control
+        if [[ "$AMC_VERSION" != latest ]]; then
+          if [[ ! "$AMC_VERSION" =~ ^[0-9][a-zA-Z0-9.!+_-]*$ ]]; then
+            printf '%s\n' 'AMC version must be a PyPI version or latest.' >&2
+            exit 2
+          fi
+          package+="==$AMC_VERSION"
+        fi
+        python -m pip install "$package"
+    - name: Install Codex CLI
+      if: inputs.backend == 'codex'
+      shell: bash
+      run: |
+        if ! command -v codex >/dev/null 2>&1; then
+          npm install --global --ignore-scripts @openai/codex
+        fi
+    - name: Review pull request
+      id: review
+      shell: bash
+      env:
+        AMC_BACKEND: ${{ inputs.backend }}
+        AMC_PRESET: ${{ inputs.preset }}
+        AMC_JURY: ${{ inputs.jury }}
+        AMC_INCLUDE_PATHS: ${{ inputs.include-paths }}
+        AMC_EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
+        AMC_FORMAT: ${{ inputs.format }}
+        AMC_OUTPUT: ${{ inputs.output }}
+        AMC_POST_COMMENT: ${{ inputs.post-comment }}
+        AMC_DRY_RUN: ${{ inputs.dry-run }}
+        AMC_EXIT_CODE: ${{ inputs.exit-code }}
+        AMC_TIMEOUT: ${{ inputs.timeout }}
+        AMC_REPO: ${{ inputs.repo }}
+        AMC_PR_URL: ${{ github.event.pull_request.html_url }}
+        GH_TOKEN: ${{ env.GH_TOKEN || github.token }}
+        GITHUB_TOKEN: ${{ env.GH_TOKEN || github.token }}
+      run: |
+        set -euo pipefail
+        report_path="$AMC_OUTPUT"
+        if [[ -z "$report_path" || "$report_path" == *$'\n'* || "$report_path" == *$'\r'* ]]; then
+          printf '%s\n' 'AMC output must be a nonempty path on one line.' >&2
+          exit 2
+        fi
+        if [[ "$AMC_DRY_RUN" == true && -z "$AMC_PR_URL" ]]; then
+          printf '%s\n' 'AMC dry-run requires a pull request event.' >&2
+          exit 2
+        fi
+        if [[ "$AMC_BACKEND" == codex && -n "${OPENAI_API_KEY:-}" ]]; then
+          printenv OPENAI_API_KEY | codex login --with-api-key
+        fi
+
+        args=(review)
+        if [[ -n "$AMC_PR_URL" ]]; then
+          args+=("$AMC_PR_URL")
+          if [[ "$AMC_POST_COMMENT" == true || "$AMC_DRY_RUN" == true ]]; then
+            args+=(--post-comment)
+          fi
+        fi
+        args+=("--repo=$AMC_REPO" "--backend=$AMC_BACKEND" "--format=$AMC_FORMAT"
+          "--output=$report_path" "--timeout=$AMC_TIMEOUT")
+        if [[ -n "$AMC_PRESET" ]]; then args+=("--preset=$AMC_PRESET"); fi
+        if [[ "$AMC_JURY" == true ]]; then args+=(--jury); fi
+        if [[ "$AMC_DRY_RUN" == true ]]; then args+=(--dry-run); fi
+        if [[ "$AMC_EXIT_CODE" == true ]]; then args+=(--exit-code); fi
+        while IFS= read -r pattern; do
+          if [[ -n "$pattern" ]]; then args+=("--include=$pattern"); fi
+        done <<< "$AMC_INCLUDE_PATHS"
+        while IFS= read -r pattern; do
+          if [[ -n "$pattern" ]]; then args+=("--exclude=$pattern"); fi
+        done <<< "$AMC_EXCLUDE_PATHS"
+
+        review_status=0
+        amc "${args[@]}" || review_status=$?
+        if [[ "$review_status" -le 1 && -f "$report_path" ]]; then
+          printf 'report-path=%s\n' "$report_path" >> "$GITHUB_OUTPUT"
+        fi
+        printf 'exit-code=%s\n' "$review_status" >> "$GITHUB_OUTPUT"
+        exit "$review_status"
