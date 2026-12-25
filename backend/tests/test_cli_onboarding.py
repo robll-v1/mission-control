@@ -382,6 +382,13 @@ def test_init_without_backend_exits_nonzero(monkeypatch, capsys):
 
 
 def test_cli_source_has_no_system_emoji():
-    source = Path(cli.__file__).read_text(encoding='utf-8')
-    found = sorted({char for char in EMOJI if char in source})
+    cli_path = Path(cli.__file__).resolve()
+    source_files = sorted(cli_path.parent.glob('*.py')) if cli_path.name == '__init__.py' else [cli_path]
+    assert len(source_files) >= 8
+    found = sorted({
+        char
+        for path in source_files
+        for char in EMOJI
+        if char in path.read_text(encoding='utf-8')
+    })
     assert found == []
