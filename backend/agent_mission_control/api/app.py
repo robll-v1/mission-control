@@ -258,7 +258,7 @@ async def lifespan(app: FastAPI):
         logger.info('Shutdown complete.')
 
 
-app = FastAPI(title='PR Review Control', lifespan=lifespan)
+app = FastAPI(title='Agent Mission Control', lifespan=lifespan)
 app.add_middleware(LocalSecurityMiddleware)
 
 

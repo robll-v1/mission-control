@@ -11,6 +11,11 @@ from pathlib import Path
 import pytest
 import yaml
 
+from agent_mission_control.services.ci_workflow import (
+    CI_WORKFLOW,
+    render_ci_workflow,
+    write_ci_workflow,
+)
 from agent_mission_control.services.hook_service import (
     HOOK_BEGIN_MARKER,
     HOOK_END_MARKER,
@@ -183,15 +188,25 @@ def test_cli_hook_json_commands(git_repo, isolated_config, monkeypatch, capsys):
 
 def test_init_ci_generation_force_and_yaml(tmp_path, isolated_config, monkeypatch):
     from agent_mission_control import cli
+    from agent_mission_control.api.app import app
+
+    assert app.title == 'Agent Mission Control'
+    assert CI_WORKFLOW == render_ci_workflow()
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr('builtins.input', lambda *_: pytest.fail('CI init prompted for input'))
     target = tmp_path / '.github/workflows/amc-review.yml'
     monkeypatch.setattr(sys, 'argv', ['amc', 'init', '--ci'])
     cli.main()
-    document = yaml.safe_load(target.read_text())
+    raw_yaml = target.read_text(encoding='utf-8')
+    document = yaml.safe_load(raw_yaml)
     assert 'pull_request' in document['on']
-    assert any('upload-sarif' in step.get('uses', '') for step in document['jobs']['review']['steps'])
+    steps = document['jobs']['review']['steps']
+    amc_step = next(step for step in steps if step.get('id') == 'amc')
+    assert amc_step['uses'] == 'robll-v1/mission-control@main'
+    assert amc_step['with']['version'] == 'latest'
+    assert 'pin' in raw_yaml.lower() and '@v0.6.0' in raw_yaml
+    assert any('upload-sarif' in step.get('uses', '') for step in steps)
     target.write_text('name: Existing workflow\n', encoding='utf-8')
     with pytest.raises(SystemExit) as exited:
         cli.main()
@@ -203,6 +218,30 @@ def test_init_ci_generation_force_and_yaml(tmp_path, isolated_config, monkeypatc
     monkeypatch.setattr(sys, 'argv', ['amc', 'init', '--ci', '--ci-output', 'other/review.yaml'])
     cli.main()
     assert yaml.safe_load((tmp_path / 'other/review.yaml').read_text(encoding='utf-8')) == document
+
+
+def test_render_and_write_ci_workflow_pinning_and_validation(tmp_path):
+    pinned_path = tmp_path / '.github/workflows/pinned.yml'
+    write_ci_workflow(pinned_path, action_ref='v0.6.0', package_version='0.6.0')
+    parsed = yaml.safe_load(pinned_path.read_text(encoding='utf-8'))
+    amc_step = next(step for step in parsed['jobs']['review']['steps'] if step.get('id') == 'amc')
+    assert amc_step['uses'] == 'robll-v1/mission-control@v0.6.0'
+    assert amc_step['with']['version'] == '0.6.0'
+
+    sha = 'ff1b116000000000000000000000000000000000'
+    sha_doc = yaml.safe_load(render_ci_workflow(action_ref=sha, package_version='latest'))
+    sha_step = next(step for step in sha_doc['jobs']['review']['steps'] if step.get('id') == 'amc')
+    assert sha_step['uses'] == f'robll-v1/mission-control@{sha}'
+    assert sha_step['with']['version'] == 'latest'
+
+    bad_target = tmp_path / 'should-not-exist/workflow.yml'
+    for bad_ref in ('', 'main\n', ' main', 'main\nrun: evil', 'v0.6.0 # comment', '../escape', 'main//bad', 'main/'):
+        with pytest.raises(ValueError, match='Invalid GitHub Action ref'):
+            write_ci_workflow(bad_target, action_ref=bad_ref)
+    for bad_ver in ('', 'latest\n', ' 0.6.0', 'latest\nrun: evil', '0.6.0; id', 'v0.6.0'):
+        with pytest.raises(ValueError, match='Invalid AMC package version'):
+            write_ci_workflow(bad_target, package_version=bad_ver)
+    assert not bad_target.parent.exists()
 
 
 def test_action_yaml_and_run_script_interpolation():

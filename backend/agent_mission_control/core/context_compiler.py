@@ -60,31 +60,26 @@ _GIT_SECTION_RE = re.compile(r'^\s*\[\s*([A-Za-z0-9-]+)(?:\s+"([^"]*)")?\s*\](?:
 _PATCH_HUNK_RE = re.compile(r'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@')
 _TOKEN_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]{1,}')
 SPECIAL_KEYWORD_ALIASES = {
-    'usr1': ['sigusr1', 'signal', 'signal.notify'],
-    'sigusr1': ['usr1', 'signal', 'signal.notify'],
-    'sigterm': ['signal', 'signal.notify'],
-    'signal': ['signal.notify', 'sigusr1', 'sigterm'],
-    'rotate': ['rotation', 'rotator', 'lumberjack', 'reopen'],
-    'rotation': ['rotate', 'rotator', 'lumberjack'],
-    'rotator': ['rotate', 'rotation', 'lumberjack'],
+    'sigterm': ['signal', 'shutdown'],
+    'sigint': ['signal', 'shutdown'],
+    'signal': ['sigterm', 'sigint', 'shutdown'],
+    'rotate': ['rotation', 'rotator', 'reopen'],
+    'rotation': ['rotate', 'rotator'],
+    'rotator': ['rotate', 'rotation'],
     'reopen': ['rotate', 'rotator'],
-    'log': ['logger', 'logutil', 'logging', 'lumberjack'],
-    'logger': ['log', 'logutil', 'logging'],
-    'logging': ['log', 'logger', 'logutil'],
-    'logutil': ['log', 'logger', 'lumberjack'],
-    'service': ['mo-service', 'main.go'],
-    'main': ['main.go'],
+    'log': ['logger', 'logging'],
+    'logger': ['log', 'logging'],
+    'logging': ['log', 'logger'],
+    'service': ['services', 'server'],
 }
 PHRASE_HINTS = {
-    '日志': ['log', 'logger', 'logutil', 'lumberjack'],
-    '日志文件': ['log', 'logger', 'logutil', 'lumberjack', 'filename'],
-    '信号': ['signal', 'signal.notify'],
+    '日志': ['log', 'logger', 'logging'],
+    '日志文件': ['log', 'logger', 'logging', 'filename'],
+    '信号': ['signal'],
     '轮转': ['rotate', 'rotation', 'rotator'],
     '旋转': ['rotate', 'rotation', 'rotator'],
-    '服务': ['service', 'mo-service', 'main.go'],
+    '服务': ['service', 'server'],
     '单机': ['standalone', 'launch'],
-    'usr1': ['usr1', 'sigusr1', 'signal'],
-    'sigusr1': ['usr1', 'sigusr1', 'signal'],
 }
 GITHUB_ISSUE_TEMPLATE_PATTERNS = (
     'is there an existing issue',
@@ -1237,20 +1232,13 @@ class ContextCompiler:
     ) -> int:
         keys = keyword_set if keyword_set is not None else set(keywords)
         lowered = path.lower()
-        basename = lowered.rsplit('/', 1)[-1]
         score = 0
-        has_service_kw = bool(keys & {'service', 'mo-service', 'signal', 'sigusr1', 'usr1'})
-        has_log_kw = bool(keys & {'log', 'logger', 'logutil', 'rotate', 'rotator', 'lumberjack'})
-        if lowered.startswith('cmd/') and has_service_kw:
+        has_service_kw = bool(keys & {'service', 'services', 'server'})
+        has_log_kw = bool(keys & {'log', 'logger', 'logging', 'rotate', 'rotator'})
+        if (lowered.startswith('cmd/') or '/services/' in f'/{lowered}') and has_service_kw:
             score += 6
-        if lowered.startswith('pkg/logutil/') and has_log_kw:
-            score += 8
-        if basename == 'main.go' and has_service_kw:
-            score += 8
-        if basename == 'internal.go' and has_log_kw:
-            score += 7
-        if basename.endswith('_test.go') and bool(keys & {'log', 'logutil', 'rotate', 'signal', 'usr1', 'sigusr1'}):
-            score += 4
+        if '/log' in f'/{lowered}' and has_log_kw:
+            score += 6
         return score
 
     @staticmethod
@@ -1275,10 +1263,6 @@ class ContextCompiler:
         for keyword in keywords[:18]:
             if keyword in content:
                 score += min(content.count(keyword), 3) * 2
-        if bool(keys & {'signal', 'usr1', 'sigusr1'}) and 'signal.notify' in content:
-            score += 10
-        if bool(keys & {'log', 'rotate', 'rotator', 'lumberjack'}) and 'lumberjack' in content:
-            score += 12
         if bool(keys & {'rotate', 'rotator'}) and '.rotate(' in content:
             score += 8
         return score

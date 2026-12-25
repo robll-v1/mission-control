@@ -54,9 +54,41 @@ _CAMEL_CASE_RE = re.compile(
     r'(?<![A-Za-z0-9_])([a-z][a-z0-9]*[A-Z][A-Za-z0-9]*|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*)(?![A-Za-z0-9_])'
 )
 _ASCII_TOKEN_RE = re.compile(r'(?<![A-Za-z0-9_])[A-Za-z0-9_]{3,}(?![A-Za-z0-9_])')
+_CJK_CHAR_RE = re.compile(r'[\u4e00-\u9fff]')
 _CJK_RUN_RE = re.compile(r'[\u4e00-\u9fff]{2,}')
+_CJK_BIGRAM_RE = re.compile(r'^[\u4e00-\u9fff]{2}$')
 _ROUTE_PARAM_RE = re.compile(r'(?:\{[^}]+\}|<[^>]+>|:[A-Za-z_][A-Za-z0-9_]*)')
 _PATH_LINE_SUFFIX_RE = re.compile(r':\d+(?:-\d+)?$')
+
+# Interchangeable Simplified Chinese orthographic variants in review findings.
+_CJK_VARIANT_MAP: tuple[tuple[str, str], ...] = (
+    ('泄露', '泄漏'),
+    ('登陆', '登录'),
+    ('帐号', '账号'),
+    ('帐户', '账户'),
+    ('缺省', '默认'),
+)
+
+# High-frequency generic Chinese review boilerplate stripped before bigram
+# extraction and CJK title similarity so unrelated pure-Chinese findings in the
+# same file never falsely merge on shared review phrasing.
+_CJK_STOPWORDS: frozenset[str] = frozenset({
+    '存在', '问题', '导致', '可能', '需要', '代码', '文件', '逻辑', '处理',
+    '引起', '造成', '引发', '属于', '进行', '使用', '通过', '采用', '调用',
+    '执行', '实现', '完成', '直接', '相关', '对应', '当前', '此处', '这里',
+    '这段', '这个', '这种', '以下', '如下', '上述', '其他', '另外', '时候',
+    '情况', '场景', '过程', '流程', '操作', '方式', '方法', '函数', '接口',
+    '功能', '模块', '内容', '检查', '避免', '防止', '确保', '保证', '建议',
+    '应该', '应当', '必须', '务必', '潜在', '容易', '严重', '风险', '漏洞',
+    '隐患', '缺陷', '警告', '提示', '错误', '异常', '故障', '没有', '未能',
+    '无法', '不能',
+})
+_CJK_STOPWORD_RE = re.compile(
+    '|'.join(re.escape(w) for w in sorted(_CJK_STOPWORDS, key=lambda w: (-len(w), w)))
+)
+# Unambiguous single-character Chinese grammatical particles used only as
+# segment boundaries (avoiding characters that occur inside CS terms like 并发/请求/内存/过期).
+_CJK_PARTICLE_RE = re.compile(r'[的了把被将且但也仍该此这那某]')
 
 _FILE_EXTENSIONS = frozenset({
     'py', 'go', 'js', 'jsx', 'ts', 'tsx', 'rs', 'java', 'kt', 'rb', 'php',
@@ -248,60 +280,84 @@ _DEFECT_CONCEPT_CUES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ('sql-injection', (
         'sql injection', 'sqli', 'sql注入', 'sql 注入', 'sql拼接', '拼接sql',
         '拼接 sql', 'f-string sql', 'unsanitized sql', 'parameterized query', '参数化查询',
+        '查询注入', '语句注入', '拼接查询', '拼接语句', '未参数化',
     )),
     ('null-deref', (
         'null deref', 'null pointer', 'none deref', 'null check', 'missing null',
         'nil deref', 'nil pointer', 'attributeerror', 'nullpointer', 'dereference of none',
         '空指针', '未判空', '空值解引用', '可能为none', '可能为 none', '可能为空',
+        '空值检查', '判空检查', '未检查为空', '未判断为空', '空引用', '空对象',
+        '缺少判空', '缺少空值',
     )),
     ('concurrency', (
         'race condition', 'data race', 'deadlock', 'thread safe', 'thread-safe',
         'toctou', 'lock ordering', 'without lock', 'missing lock', 'concurrent access',
         'concurrent map', 'shared lock', '竞态', '数据竞争', '死锁', '并发冲突',
-        '线程安全', '未加锁', '锁竞争', '并发读写',
+        '线程安全', '未加锁', '锁竞争', '并发读写', '未上锁', '缺少互斥锁',
+        '缺少锁', '未持有锁', '并发修改', '并发写入', '并发访问', '竞争条件',
+        '并发安全', '互斥锁',
     )),
     ('resource-leak', (
         'resource leak', 'memory leak', 'fd leak', 'file leak', 'connection leak',
         'conn leak', 'handle leak', 'socket leak', 'never closed', 'not closed',
         'unclosed', 'leak connection', '未关闭', '资源泄漏', '资源泄露',
         '连接泄漏', '连接泄露', '内存泄漏', '内存泄露', '句柄泄漏', '句柄泄露',
+        '未释放', '没有关闭', '没有释放', '忘记关闭', '忘记释放', '句柄耗尽',
+        '连接耗尽', '连接池耗尽', '文件描述符泄漏', '文件描述符泄露', '游标泄漏',
+        '游标泄露', '连接未关', '资源未释放',
     )),
     ('error-handling', (
         'swallowed error', 'swallows error', 'silent failure', 'unchecked error',
         'unhandled exception', 'bare except', 'ignores error', 'ignored error',
-        '吞掉异常', '忽略错误', '未处理异常', '异常处理不当',
+        '吞掉异常', '忽略错误', '未处理异常', '异常处理不当', '忽略异常',
+        '静默失败', '未捕获异常', '吞掉错误', '未检查错误', '吞没异常',
     )),
     ('auth', (
         'auth bypass', 'authorization', 'authentication', 'access control',
         'permission check', 'missing auth', 'unauthenticated', 'unauthorized',
         'privilege escalation', 'idor', '越权', '未鉴权', '权限绕过',
-        '权限检查', '认证绕过', '访问控制', '缺少鉴权',
+        '权限检查', '认证绕过', '访问控制', '缺少鉴权', '权限校验',
+        '未校验权限', '未验证权限', '缺少权限', '未认证', '身份校验',
+        '身份验证', '归属校验',
     )),
     ('xss', (
         'cross-site scripting', 'xss', 'html injection', 'script injection',
-        '跨站脚本', 'html注入', '脚本注入',
+        '跨站脚本', 'html注入', '脚本注入', '未转义输出', '跨站攻击',
     )),
     ('path-traversal', (
         'path traversal', 'directory traversal', 'zip slip', 'symlink',
         'arbitrary file read', 'arbitrary file write', '路径遍历', '目录穿越', '符号链接',
+        '路径穿越', '目录遍历', '越界文件', '任意文件读写', '任意文件覆盖',
+        '任意文件读取', '任意文件写入',
     )),
     ('command-injection', (
         'command injection', 'shell injection', 'shell=true', 'os.system',
         'unsafe eval', 'arbitrary code execution', '命令注入', '代码注入',
+        '任意命令执行', '任意代码执行', '系统命令注入',
     )),
     ('input-validation', (
         'input validation', 'off-by-one', 'off by one', 'out of bounds',
         'out-of-bounds', 'buffer overflow', 'integer overflow', 'unvalidated user input',
         '数组越界', '索引越界', '整数溢出', '未校验输入', '输入校验',
+        '边界校验', '边界检查', '越界访问', '缓冲区溢出', '未校验参数',
+        '参数校验', '边界条件', '越界读写', '算术溢出',
     )),
     ('performance', (
         'n+1', 'n-plus-one', 'unbounded query', 'quadratic', 'redos',
-        'slow query', '性能退化', '慢查询', '全表扫描',
+        'slow query', '性能退化', '慢查询', '全表扫描', '内存暴涨',
+        '内存溢出', '缺少分页', '无界查询', '性能瓶颈', '循环查询',
     )),
     ('secrets', (
         'credential', 'hardcoded secret', 'api key', 'password exposed',
         'secret exposed', 'secrets exposed', 'error log', 'token leak',
         'sensitive data', '敏感信息', '密钥泄漏', '密钥泄露', '凭据暴露', '明文密码',
+        '明文密钥', '硬编码密钥', '硬编码密码', '泄露密码', '泄漏密码',
+        '凭据泄漏', '凭据泄露', '令牌泄漏', '令牌泄露',
+    )),
+    ('state-integrity', (
+        'transaction rollback', 'data corruption', 'data inconsistency',
+        '未回滚', '没有回滚', '回滚失败', '数据不一致', '状态不一致',
+        '账实不符', '数据损坏', '状态损坏',
     )),
 )
 
@@ -772,21 +828,88 @@ def _independent_symbol_count(symbols: set[str] | frozenset[str]) -> int:
     return len(roots)
 
 
+def _scrub_cjk_text(text: str) -> str:
+    """Normalize common CJK orthographic variants and break runs at generic review stopwords."""
+    if not text or not _CJK_CHAR_RE.search(text):
+        return text
+    cleaned = text
+    for variant, canonical in _CJK_VARIANT_MAP:
+        if variant in cleaned:
+            cleaned = cleaned.replace(variant, canonical)
+    cleaned = _CJK_STOPWORD_RE.sub(' ', cleaned)
+    cleaned = _CJK_PARTICLE_RE.sub(' ', cleaned)
+    return _WHITESPACE_RE.sub(' ', cleaned).strip()
+
+
+def _normalize_cjk_prose(text: str) -> str:
+    """Normalize full finding prose (title + detail) without the 80-char title cap."""
+    if not text:
+        return ''
+    cleaned = _TITLE_PUNCT_RE.sub(' ', str(text).lower())
+    return _scrub_cjk_text(_WHITESPACE_RE.sub(' ', cleaned).strip())
+
+
+def _extract_cjk_bigrams(scrubbed_text: str) -> frozenset[str]:
+    """Extract 2-char CJK bigrams from stopword-scrubbed text (including 2- and 3-char runs)."""
+    if not scrubbed_text:
+        return frozenset()
+    bigrams: set[str] = set()
+    for run in _CJK_RUN_RE.findall(scrubbed_text):
+        for i in range(len(run) - 1):
+            tok = run[i:i + 2]
+            if tok not in _CJK_STOPWORDS:
+                bigrams.add(tok)
+    return frozenset(bigrams)
+
+
+def _count_cjk_shared_runs(scrubbed_text: str, shared_cjk: set[str] | frozenset[str]) -> int:
+    """Count distinct maximal contiguous spans of shared CJK bigrams in ``scrubbed_text``."""
+    if not scrubbed_text or not shared_cjk:
+        return 0
+    spans: set[str] = set()
+    for seg in _CJK_RUN_RE.findall(scrubbed_text):
+        run_start: int | None = None
+        for i in range(len(seg) - 1):
+            if seg[i:i + 2] in shared_cjk:
+                if run_start is None:
+                    run_start = i
+            elif run_start is not None:
+                spans.add(seg[run_start:i + 1])
+                run_start = None
+        if run_start is not None:
+            spans.add(seg[run_start:len(seg)])
+    return len(spans)
+
+
+def _effective_token_count(
+    shared_tokens: set[str] | frozenset[str],
+    scrubbed_a: str,
+    scrubbed_b: str,
+) -> int:
+    """Count independent shared tokens, collapsing overlapping CJK bigrams within one word."""
+    if not shared_tokens:
+        return 0
+    cjk_shared = {t for t in shared_tokens if _CJK_BIGRAM_RE.fullmatch(t)}
+    ascii_count = len(shared_tokens) - len(cjk_shared)
+    if not cjk_shared:
+        return ascii_count
+    cjk_runs = min(
+        _count_cjk_shared_runs(scrubbed_a, cjk_shared),
+        _count_cjk_shared_runs(scrubbed_b, cjk_shared),
+    )
+    return ascii_count + cjk_runs
+
+
 def extract_content_tokens(text: str) -> frozenset[str]:
     """Extract normalized non-stopword content tokens (ASCII words + CJK bigrams)."""
     if not text:
         return frozenset()
-    norm = normalize_title(text)
+    scrubbed = _scrub_cjk_text(normalize_title(text))
     tokens: set[str] = set()
-    for tok in _ASCII_TOKEN_RE.findall(norm):
+    for tok in _ASCII_TOKEN_RE.findall(scrubbed):
         if tok not in _CONTENT_STOPWORDS and not tok.isdigit():
             tokens.add(tok)
-    for run in _CJK_RUN_RE.findall(norm):
-        if len(run) <= 3:
-            tokens.add(run)
-        else:
-            for i in range(len(run) - 1):
-                tokens.add(run[i:i + 2])
+    tokens.update(_extract_cjk_bigrams(scrubbed))
     return frozenset(tokens)
 
 
@@ -867,8 +990,8 @@ def score_finding_pair(
         )
 
     # Extract shared multi-signal features.
-    title_a = normalize_title(a.title)
-    title_b = normalize_title(b.title)
+    title_a = _scrub_cjk_text(normalize_title(a.title))
+    title_b = _scrub_cjk_text(normalize_title(b.title))
     title_sim = SequenceMatcher(None, title_a, title_b).ratio() if (title_a and title_b) else 0.0
 
     toks_a = extract_content_tokens(a.title)
@@ -876,6 +999,7 @@ def score_finding_pair(
     shared_toks = toks_a & toks_b
     min_toks = min(len(toks_a), len(toks_b))
     tok_overlap = (len(shared_toks) / min_toks) if min_toks > 0 else 0.0
+    eff_shared_toks = _effective_token_count(shared_toks, title_a, title_b)
 
     idents_a, tech_a = extract_code_symbols(a.title, a.detail, path=a.path)
     idents_b, tech_b = extract_code_symbols(b.title, b.detail, path=b.path)
@@ -883,6 +1007,46 @@ def score_finding_pair(
     all_syms_b = idents_b | tech_b
     shared_idents = idents_a & idents_b
     shared_syms = all_syms_a & all_syms_b
+
+    # Pure-CJK lexical anchor features (title + detail) used when neither
+    # finding carries ASCII code symbols. Using full prose (title + detail)
+    # ensures distinct details disambiguate nearby findings in the same file
+    # while still letting rich details rescue paraphrased titles.
+    title_cjk_a = _extract_cjk_bigrams(title_a)
+    title_cjk_b = _extract_cjk_bigrams(title_b)
+    shared_title_cjk = title_cjk_a & title_cjk_b
+
+    full_clean_a = _normalize_cjk_prose(f'{a.title}\n{a.detail}')
+    full_clean_b = _normalize_cjk_prose(f'{b.title}\n{b.detail}')
+    full_cjk_a = _extract_cjk_bigrams(full_clean_a)
+    full_cjk_b = _extract_cjk_bigrams(full_clean_b)
+    shared_full_cjk = full_cjk_a & full_cjk_b
+    cjk_only_anchor_mode = bool(
+        not all_syms_a and not all_syms_b and full_cjk_a and full_cjk_b
+    )
+    if cjk_only_anchor_mode and shared_full_cjk:
+        cjk_jaccard = len(shared_full_cjk) / len(full_cjk_a | full_cjk_b)
+        cjk_overlap = len(shared_full_cjk) / min(len(full_cjk_a), len(full_cjk_b))
+        cjk_combined = 0.5 * cjk_jaccard + 0.5 * cjk_overlap
+        indep_cjk_runs = min(
+            _count_cjk_shared_runs(full_clean_a, shared_full_cjk),
+            _count_cjk_shared_runs(full_clean_b, shared_full_cjk),
+        )
+    else:
+        cjk_combined = 0.0
+        indep_cjk_runs = 0
+    if cjk_only_anchor_mode and shared_title_cjk and title_cjk_a and title_cjk_b:
+        title_cjk_combined = (
+            0.5 * (len(shared_title_cjk) / len(title_cjk_a | title_cjk_b))
+            + 0.5 * (len(shared_title_cjk) / min(len(title_cjk_a), len(title_cjk_b)))
+        )
+        title_cjk_runs = min(
+            _count_cjk_shared_runs(title_a, shared_title_cjk),
+            _count_cjk_shared_runs(title_b, shared_title_cjk),
+        )
+    else:
+        title_cjk_combined = 0.0
+        title_cjk_runs = 0
 
     inferred_a = infer_defect_families(a.title, a.detail)
     inferred_b = infer_defect_families(b.title, b.detail)
@@ -906,8 +1070,9 @@ def score_finding_pair(
         )
         pathless_score = max(
             title_sim if title_sim >= 0.75 else 0.0,
-            tok_overlap if (len(shared_toks) >= 2 and tok_overlap >= 0.75) else 0.0,
+            tok_overlap if (eff_shared_toks >= 2 and tok_overlap >= 0.75) else 0.0,
             sym_combined if (len(shared_syms) >= 2 and sym_combined >= 0.75) else 0.0,
+            cjk_combined if (cjk_only_anchor_mode and indep_cjk_runs >= 2 and cjk_combined >= 0.75) else 0.0,
         )
         matched = pathless_score >= 0.75
         return MatchResult(
@@ -929,7 +1094,8 @@ def score_finding_pair(
         prox = 0.55
     prox_score = 0.28 * prox
 
-    # 2. Language-invariant code-symbol anchor score.
+    # 2. Language-invariant code-symbol anchor score (with pure-CJK lexical anchor
+    #    fallback when neither finding contains ASCII code identifiers).
     if all_syms_a and all_syms_b:
         sym_jaccard = len(shared_syms) / len(all_syms_a | all_syms_b)
         sym_overlap = len(shared_syms) / min(len(all_syms_a), len(all_syms_b))
@@ -940,6 +1106,7 @@ def score_finding_pair(
         sym_combined = 0.0
 
     indep_shared_syms = _independent_symbol_count(shared_syms)
+    has_cjk_corr = False
     if indep_shared_syms >= 2:
         sym_score = 0.32 + 0.18 * sym_combined
     elif len(shared_syms) >= 1:
@@ -947,6 +1114,22 @@ def score_finding_pair(
     elif idents_a and idents_b and not shared_idents:
         # Both findings point to concrete, disjoint code identifiers (e.g. build_query vs open_conn).
         sym_score = -0.18 if (line_diff is not None and line_diff >= 6) else -0.12
+    elif cjk_only_anchor_mode and not cat_match.conflict:
+        exact_cat_rel = cat_match.relation in {'exact', 'exact_via_inference', 'inferred_exact'}
+        if indep_cjk_runs >= 4 and cjk_combined >= 0.20:
+            sym_score = 0.26 + 0.18 * cjk_combined
+            has_cjk_corr = True
+        elif indep_cjk_runs >= 3 and (cjk_combined >= 0.24 or (cjk_combined >= 0.08 and exact_cat_rel)):
+            sym_score = 0.18 + 0.16 * cjk_combined
+            has_cjk_corr = True
+        elif indep_cjk_runs >= 2 and cjk_combined >= 0.35:
+            sym_score = 0.18 + 0.16 * cjk_combined
+            has_cjk_corr = True
+        elif indep_cjk_runs == 1 and cjk_combined >= 0.50:
+            sym_score = 0.12 + 0.10 * cjk_combined
+            has_cjk_corr = True
+        else:
+            sym_score = 0.0
     else:
         sym_score = 0.0
 
@@ -960,18 +1143,19 @@ def score_finding_pair(
     shared_non_sym_toks = non_sym_toks_a & non_sym_toks_b
     min_non_sym = min(len(non_sym_toks_a), len(non_sym_toks_b))
     non_sym_overlap = (len(shared_non_sym_toks) / min_non_sym) if min_non_sym > 0 else 0.0
+    eff_shared_non_sym = _effective_token_count(shared_non_sym_toks, title_a, title_b)
 
     if cat_match.conflict:
         semantic_text = (
             non_sym_overlap * 0.85
-            if len(shared_non_sym_toks) >= 2
-            else (non_sym_overlap * 0.50 if len(shared_non_sym_toks) == 1 else min(title_sim, 0.15))
+            if eff_shared_non_sym >= 2
+            else (non_sym_overlap * 0.50 if eff_shared_non_sym == 1 else min(title_sim, 0.15))
         )
     else:
         tok_signal = (
             0.85 * tok_overlap
-            if len(shared_toks) >= 2
-            else (0.55 * tok_overlap if (len(shared_toks) == 1 and tok_overlap >= 0.45) else 0.0)
+            if eff_shared_toks >= 2
+            else (0.55 * tok_overlap if (len(shared_toks) >= 1 and tok_overlap >= 0.45) else 0.0)
         )
         semantic_text = max(title_sim, tok_signal)
     text_score = 0.30 * semantic_text
@@ -991,6 +1175,7 @@ def score_finding_pair(
 
     # Cross-round shifted-line semantic rescue (when edits shifted lines > window
     # without diff hunks, e.g. missing review_revision). Disabled on same_snapshot.
+    exact_cat_rel = cat_match.relation in {'exact', 'exact_via_inference', 'inferred_exact'}
     if (
         not same_snapshot
         and not cat_match.conflict
@@ -998,12 +1183,14 @@ def score_finding_pair(
         and (line_diff is None or line_diff > max_proximity_window)
         and (
             title_sim >= 0.65
-            or (len(shared_toks) >= 2 and tok_overlap >= 0.65)
-            or (len(shared_syms) >= 1 and sym_combined >= 0.55 and (title_sim >= 0.45 or cat_match.relation in {'exact', 'exact_via_inference', 'inferred_exact'}))
+            or (eff_shared_toks >= 2 and tok_overlap >= 0.65)
+            or (len(shared_syms) >= 1 and sym_combined >= 0.55 and (title_sim >= 0.45 or exact_cat_rel))
+            or (cjk_only_anchor_mode and indep_cjk_runs >= 2 and cjk_combined >= 0.35 and (title_sim >= 0.35 or exact_cat_rel))
+            or (cjk_only_anchor_mode and exact_cat_rel and title_sim >= 0.45 and title_cjk_runs >= 2 and title_cjk_combined >= 0.35)
         )
     ):
         dist_penalty = min(line_diff, 500) / 5000.0 if line_diff is not None else 0.02
-        shifted_score = 0.62 + 0.22 * max(title_sim, sym_combined) - (0.04 * rank_diff) - dist_penalty
+        shifted_score = 0.62 + 0.22 * max(title_sim, sym_combined, cjk_combined, title_cjk_combined) - (0.04 * rank_diff) - dist_penalty
         raw_score = max(raw_score, shifted_score)
 
     # Same-snapshot missing-line rescue (when at least one juror omitted line numbers).
@@ -1013,11 +1200,13 @@ def score_finding_pair(
         and not cat_match.conflict
         and (
             title_sim >= 0.65
-            or (len(shared_toks) >= 2 and tok_overlap >= 0.60)
+            or (eff_shared_toks >= 2 and tok_overlap >= 0.60)
             or (len(shared_syms) >= 2 and sym_combined >= 0.65)
+            or (cjk_only_anchor_mode and indep_cjk_runs >= 2 and cjk_combined >= 0.35 and (title_sim >= 0.35 or exact_cat_rel))
+            or (cjk_only_anchor_mode and exact_cat_rel and title_sim >= 0.45 and title_cjk_runs >= 2 and title_cjk_combined >= 0.35)
         )
     ):
-        raw_score = max(raw_score, 0.65 + 0.20 * max(title_sim, tok_overlap, sym_combined))
+        raw_score = max(raw_score, 0.65 + 0.20 * max(title_sim, tok_overlap, sym_combined, cjk_combined, title_cjk_combined))
 
     # Corroboration invariant: proximity + severity alone must NEVER merge
     # unrelated bugs in the same file.
@@ -1025,10 +1214,10 @@ def score_finding_pair(
     has_cat_corr = cat_match.relation in {'exact', 'exact_via_inference', 'inferred_exact'}
     has_text_corr = (
         title_sim >= 0.45
-        or len(shared_toks) >= 2
+        or eff_shared_toks >= 2
         or (len(shared_toks) >= 1 and tok_overlap >= 0.45)
     )
-    has_corroboration = has_symbol_corr or has_cat_corr or has_text_corr
+    has_corroboration = has_symbol_corr or has_cjk_corr or has_cat_corr or has_text_corr
 
     if not has_corroboration:
         final_score = min(max(0.0, raw_score), 0.45)
@@ -1049,7 +1238,7 @@ def score_finding_pair(
         close_enough = in_same_hunk or (line_diff is not None and line_diff <= 10)
         strong_override = (
             (indep_shared_syms >= 2 and sym_combined >= 0.50)
-            or (len(shared_non_sym_toks) >= 2 and non_sym_overlap >= 0.55)
+            or (eff_shared_non_sym >= 2 and non_sym_overlap >= 0.55)
         )
         if not (close_enough and strong_override):
             final_score = min(max(0.0, raw_score), 0.49)
