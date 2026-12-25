@@ -431,18 +431,27 @@ class Database:
               ON finding_attestations(task_id, finding_id, created_at)
             '''
         )
+        # Ensure idx_finding_attestations_task_created covers
+        # `WHERE task_id = ? ORDER BY created_at ASC, rowid ASC` via SQLite's
+        # implicit trailing rowid (rebuilding in-place if an older v4 DB has
+        # the legacy `(task_id, created_at, id)` definition).
+        task_created_cols = [
+            row['name']
+            for row in self.conn.execute(
+                "PRAGMA index_info('idx_finding_attestations_task_created')"
+            ).fetchall()
+        ]
+        if task_created_cols and task_created_cols != ['task_id', 'created_at']:
+            self.conn.execute('DROP INDEX idx_finding_attestations_task_created')
         self.conn.execute(
             '''
             CREATE INDEX IF NOT EXISTS idx_finding_attestations_task_created
-              ON finding_attestations(task_id, created_at, id)
+              ON finding_attestations(task_id, created_at)
             '''
         )
-        self.conn.execute(
-            '''
-            CREATE INDEX IF NOT EXISTS idx_finding_attestations_task_finding_created
-              ON finding_attestations(task_id, finding_id, created_at, id)
-            '''
-        )
+        # Drop the superseded `(task_id, finding_id, created_at, id)` index now
+        # that `idx_finding_attestations_task_finding` covers `(created_at, rowid)`.
+        self.conn.execute('DROP INDEX IF EXISTS idx_finding_attestations_task_finding_created')
         self.conn.execute(
             '''
             CREATE INDEX IF NOT EXISTS idx_finding_attestations_task_kind_stance
@@ -913,7 +922,7 @@ class Database:
                     '''
                     SELECT * FROM finding_attestations
                     WHERE task_id = ? AND finding_id = ?
-                    ORDER BY created_at ASC, id ASC
+                    ORDER BY created_at ASC, rowid ASC
                     ''',
                     (task_id, finding_id),
                 ).fetchall()
@@ -922,7 +931,7 @@ class Database:
                     '''
                     SELECT * FROM finding_attestations
                     WHERE task_id = ?
-                    ORDER BY created_at ASC, id ASC
+                    ORDER BY created_at ASC, rowid ASC
                     ''',
                     (task_id,),
                 ).fetchall()
@@ -940,7 +949,7 @@ class Database:
                 '''
                 SELECT * FROM finding_attestations
                 WHERE task_id = ? AND finding_id = ?
-                ORDER BY created_at ASC, id ASC
+                ORDER BY created_at ASC, rowid ASC
                 ''',
                 (task_id, finding_id),
             ).fetchall()
@@ -972,7 +981,7 @@ class Database:
                 '''
                 SELECT * FROM finding_attestations
                 WHERE task_id = ?
-                ORDER BY created_at ASC, id ASC
+                ORDER BY created_at ASC, rowid ASC
                 ''',
                 (task_id,),
             ).fetchall()
@@ -1008,7 +1017,7 @@ class Database:
                     f'''
                     SELECT * FROM finding_attestations
                     WHERE task_id IN ({placeholders})
-                    ORDER BY created_at ASC, id ASC
+                    ORDER BY task_id ASC, created_at ASC, rowid ASC
                     ''',
                     chunk,
                 ).fetchall()

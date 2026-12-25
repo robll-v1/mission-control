@@ -714,12 +714,11 @@ class BlindJuryService:
             round_language=language,
         )
         adapter = self._build_adapter(settings)
-        now = time.time()
         if adapter is None:
             return self._degraded_uncertain(
                 task.id, targets, verifier_backend, None, None, revision,
                 f'Verifier adapter `{verifier_backend}` unavailable; original 1/2 finding preserved.',
-                now,
+                time.time(),
             )
 
         eff_model = getattr(adapter, 'model', settings.model)
@@ -739,6 +738,7 @@ class BlindJuryService:
         )
         if active.cancel_requested:
             return []
+        now = time.time()
         if timed_out or (returncode not in (0, None) and not raw_text):
             reason = (
                 f'Disagreement falsification by {verifier_backend} timed out after {int(timeout_sec)}s; original 1/2 finding preserved.'

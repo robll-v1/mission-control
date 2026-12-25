@@ -790,3 +790,133 @@ def test_cli_report_to_json_includes_likely_fixed_findings():
     assert retained_json['unverified_findings'] == [
         {'severity': 'critical', 'path': 'notes.py', 'line': 24, 'summary': 'SQL injection'}
     ]
+
+
+def test_falsify_subset_stamps_completion_time_and_preserves_order_on_clock_ties(
+    git_repo, tmp_path, isolated_config, monkeypatch
+):
+    """Falsification timestamps must reflect subprocess completion (not launch), and identical
+    clock ticks with inverted UUIDs must still return independent_review before falsification."""
+    from agent_mission_control.core.models import FindingAttestation, TrackedFinding
+    from agent_mission_control.services import blind_jury_service as bjs_mod
+
+    db, mission, artifacts, worktrees, contexts, task = _make_jury_env(git_repo, tmp_path)
+    try:
+        finding = TrackedFinding(
+            id='f_clock_tie',
+            task_id=task.id,
+            fingerprint='fp_clock_tie',
+            severity='medium',
+            path='exec.py',
+            line=1,
+            title='Delete race',
+            first_round=1,
+            last_round=1,
+            status=TrackedStatus.NEW,
+            system_status=TrackedStatus.NEW,
+            created_at=1000.0,
+            updated_at=1000.0,
+        )
+        db.save_finding(finding)
+
+        adapters = {'claude-code': _FakeAdapter('claude-code', '')}
+        jury = BlindJuryService(
+            db=db,
+            mission=mission,
+            worktrees=worktrees,
+            artifacts=artifacts,
+            contexts=contexts,
+            adapters=adapters,
+            detect_all_fn=lambda: [SimpleNamespace(name='codex'), SimpleNamespace(name='claude-code')],
+        )
+        active = bjs_mod._ActiveJury(
+            id='jury_ts_test',
+            task_id=task.id,
+            jurors=('codex', 'claude-code'),
+            falsify_disagreements=True,
+        )
+
+        # Advance fake clock ONLY inside _run_subprocess_text to prove `now` is captured AFTER completion.
+        clock = {'t': 2000.0}
+        monkeypatch.setattr(bjs_mod.time, 'time', lambda: clock['t'])
+
+        def _fake_subprocess(_active, **_kw):
+            clock['t'] = 2005.25
+            payload = json.dumps({
+                'verifications': [{
+                    'finding_id': finding.id,
+                    'stance': 'disputed',
+                    'rationale': 'checked',
+                    'evidence': 'exec.py:1',
+                    'trigger_path': '',
+                }]
+            })
+            return f'```json\n{payload}\n```', 0, False, ''
+
+        monkeypatch.setattr(jury, '_run_subprocess_text', _fake_subprocess)
+        atts = jury._falsify_subset(
+            active,
+            task=task,
+            targets=[finding],
+            verifier_backend='claude-code',
+            worktree_path=str(git_repo),
+            revision='abc123',
+            language='en',
+            timeout_sec=10.0,
+        )
+        assert len(atts) == 1
+        assert atts[0].created_at == 2005.25
+
+        # Also prove degraded timeout/failure stamps completion time (not pre-subprocess launch time).
+        clock['t'] = 3000.0
+
+        def _fake_timeout(_active, **_kw):
+            clock['t'] = 3010.5
+            return '', None, True, ''
+
+        monkeypatch.setattr(jury, '_run_subprocess_text', _fake_timeout)
+        degraded = jury._falsify_subset(
+            active,
+            task=task,
+            targets=[finding],
+            verifier_backend='claude-code',
+            worktree_path=str(git_repo),
+            revision='abc123',
+            language='en',
+            timeout_sec=10.0,
+        )
+        assert len(degraded) == 1
+        assert degraded[0].stance == AttestationStance.UNCERTAIN
+        assert degraded[0].created_at == 3010.5
+
+        # Simulate Windows 15.6ms identical-float clock tie with inverted UUIDs (`ffff...` before `0000...`).
+        tied_ts = 4000.0
+        db.save_attestations([
+            FindingAttestation(
+                id='ffff99999999',
+                task_id=task.id,
+                finding_id=finding.id,
+                kind='independent_review',
+                stance=AttestationStance.CONFIRMED,
+                backend='codex',
+                created_at=tied_ts,
+            )
+        ])
+        db.save_attestations([
+            FindingAttestation(
+                id='000011111111',
+                task_id=task.id,
+                finding_id=finding.id,
+                kind='falsification',
+                stance=AttestationStance.DISPUTED,
+                backend='claude-code',
+                created_at=tied_ts,
+            )
+        ])
+        ordered = db.list_attestations(task.id, finding_id=finding.id)
+        assert [(a.id, a.kind) for a in ordered] == [
+            ('ffff99999999', 'independent_review'),
+            ('000011111111', 'falsification'),
+        ]
+    finally:
+        db.close()
