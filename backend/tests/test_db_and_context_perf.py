@@ -167,14 +167,19 @@ def test_sqlite_hot_queries_use_indexes_without_scans_or_temp_sorts(tmp_path):
                 'idx_findings_task_last_round',
             ),
             'list_attestations_task': (
-                'SELECT * FROM finding_attestations WHERE task_id = ? ORDER BY created_at ASC, id ASC',
+                'SELECT * FROM finding_attestations WHERE task_id = ? ORDER BY created_at ASC, rowid ASC',
                 ('task_005',),
                 'idx_finding_attestations_task_created',
             ),
             'list_attestations_finding': (
-                'SELECT * FROM finding_attestations WHERE task_id = ? AND finding_id = ? ORDER BY created_at ASC, id ASC',
+                'SELECT * FROM finding_attestations WHERE task_id = ? AND finding_id = ? ORDER BY created_at ASC, rowid ASC',
                 ('task_005', 'f_005_0'),
-                'idx_finding_attestations_task_finding_created',
+                'idx_finding_attestations_task_finding',
+            ),
+            'list_attestations_by_tasks': (
+                'SELECT * FROM finding_attestations WHERE task_id IN (?, ?) ORDER BY task_id ASC, created_at ASC, rowid ASC',
+                ('task_005', 'task_006'),
+                'idx_finding_attestations_task_created',
             ),
             'list_events': (
                 'SELECT data FROM events WHERE task_id = ? ORDER BY seq ASC, rowid ASC',
@@ -271,12 +276,137 @@ def test_existing_v4_db_gets_composite_indexes_idempotently_without_backup(tmp_p
             'idx_findings_task_last_round',
             'idx_events_task_seq',
             'idx_events_task_run_seq',
+            'idx_finding_attestations_task_finding',
             'idx_finding_attestations_task_created',
-            'idx_finding_attestations_task_finding_created',
             'idx_finding_attestations_task_kind_stance',
             'idx_task_leases_updated_at',
         }
         assert expected.issubset(indexes)
+        assert 'idx_finding_attestations_task_finding_created' not in indexes
+    finally:
+        db.close()
+
+
+def test_attestation_order_breaks_timestamp_ties_by_rowid_without_temp_btree(tmp_path):
+    """Identical created_at timestamps (e.g. Windows 15.6ms clock tick ties) must preserve
+    SQLite insertion order even with lexicographically inverted UUIDs, with zero temp B-tree."""
+    db_file = tmp_path / 'attestation_tiebreak.db'
+    # Seed a legacy v4 DB carrying the old `(task_id, created_at, id)` index to
+    # also prove Database upgrades the index in-place without backup clutter.
+    seed = sqlite3.connect(db_file)
+    seed.executescript(
+        '''
+        CREATE TABLE tasks (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+        CREATE TABLE finding_attestations (
+          id TEXT PRIMARY KEY, task_id TEXT NOT NULL, finding_id TEXT NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'falsification', stance TEXT NOT NULL, backend TEXT NOT NULL,
+          model TEXT, reasoning TEXT, cross_model INTEGER NOT NULL DEFAULT 1,
+          review_revision TEXT, rationale TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '',
+          trigger_path TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL
+        );
+        CREATE INDEX idx_finding_attestations_task_created
+          ON finding_attestations(task_id, created_at, id);
+        CREATE INDEX idx_finding_attestations_task_finding_created
+          ON finding_attestations(task_id, finding_id, created_at, id);
+        PRAGMA user_version = 4;
+        '''
+    )
+    seed.close()
+
+    db = Database(str(db_file))
+    try:
+        assert db.last_backup_path is None
+        with db.locked():
+            idx_cols = [
+                row['name']
+                for row in db.conn.execute(
+                    "PRAGMA index_info('idx_finding_attestations_task_created')"
+                ).fetchall()
+            ]
+            assert idx_cols == ['task_id', 'created_at']
+
+        task = Task(id='t_tie', title='Clock tie test', repo_path=str(tmp_path), created_at=100.0, updated_at=100.0)
+        db.save_task(task)
+        finding = TrackedFinding(
+            id='f_tie',
+            task_id=task.id,
+            fingerprint='fp_tie',
+            severity='medium',
+            path='exec.py',
+            line=1,
+            title='Delete race',
+            first_round=1,
+            last_round=1,
+            status=FindingStatus.NEW,
+            system_status=FindingStatus.NEW,
+            created_at=1700000000.0,
+            updated_at=1700000000.0,
+        )
+        db.save_finding(finding)
+
+        same_ts = 1700000000.125
+        # Deliberately insert lexicographically LARGER UUID first (`ffff...`),
+        # then SMALLER UUID second (`0000...`) with the exact same created_at float.
+        db.save_attestations([
+            FindingAttestation(
+                id='ffffffffffff',
+                task_id=task.id,
+                finding_id=finding.id,
+                kind='independent_review',
+                stance=AttestationStance.CONFIRMED,
+                backend='codex',
+                created_at=same_ts,
+            )
+        ])
+        db.save_attestations([
+            FindingAttestation(
+                id='000000000000',
+                task_id=task.id,
+                finding_id=finding.id,
+                kind='falsification',
+                stance=AttestationStance.DISPUTED,
+                backend='claude-code',
+                created_at=same_ts,
+            )
+        ])
+
+        expected_order = [('ffffffffffff', 'independent_review'), ('000000000000', 'falsification')]
+        assert [(a.id, a.kind) for a in db.list_attestations(task.id)] == expected_order
+        assert [(a.id, a.kind) for a in db.list_attestations(task.id, finding_id=finding.id)] == expected_order
+
+        got_finding = db.get_finding(task.id, finding.id)
+        assert got_finding is not None
+        assert [(a.id, a.kind) for a in got_finding.attestations] == expected_order
+
+        listed_findings = db.list_findings(task.id)
+        assert [(a.id, a.kind) for a in listed_findings[0].attestations] == expected_order
+
+        batched = db.list_findings_by_tasks([task.id])
+        assert [(a.id, a.kind) for a in batched[task.id][0].attestations] == expected_order
+
+        # Verify EXPLAIN QUERY PLAN covers ORDER BY created_at ASC, rowid ASC with zero temp B-tree.
+        for sql, params, expected_idx in (
+            (
+                'SELECT * FROM finding_attestations WHERE task_id = ? ORDER BY created_at ASC, rowid ASC',
+                (task.id,),
+                'idx_finding_attestations_task_created',
+            ),
+            (
+                'SELECT * FROM finding_attestations WHERE task_id = ? AND finding_id = ? ORDER BY created_at ASC, rowid ASC',
+                (task.id, finding.id),
+                'idx_finding_attestations_task_finding',
+            ),
+            (
+                'SELECT * FROM finding_attestations WHERE task_id IN (?, ?) ORDER BY task_id ASC, created_at ASC, rowid ASC',
+                (task.id, 't_other'),
+                'idx_finding_attestations_task_created',
+            ),
+        ):
+            plan = _explain(db, sql, params)
+            joined = ' | '.join(plan)
+            assert 'SCAN ' not in joined, f'Unexpected table SCAN for {sql}: {plan}'
+            assert 'TEMP B-TREE' not in joined, f'Unexpected TEMP B-TREE for {sql}: {plan}'
+            assert expected_idx in joined, f'Expected {expected_idx} for {sql}: {plan}'
     finally:
         db.close()
 

@@ -1,6 +1,6 @@
 """Safe local editor launching and bounded repository file snippet reader (P6).
 
-Security invariants (per docs/design/redesign-spec-v1.md §2.3 #10):
+Security invariants:
 1. Target paths are resolved via ``Path.resolve()`` and must remain strictly
    inside the task's resolved ``repo_path`` root (blocks ``..`` traversal and
    symlinks escaping the repository).

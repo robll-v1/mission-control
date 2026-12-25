@@ -77,7 +77,7 @@ def test_blocked_command_inside_the_shell_wrapper_is_flagged(command):
 def test_shim_marker_in_the_output_is_flagged():
     [event] = _parse({'type': 'item.completed', 'item': {
         'id': 'item_1', 'type': 'command_execution', 'command': '/usr/bin/true',
-        'aggregated_output': 'PR Review Control policy blocked command during static review.',
+        'aggregated_output': 'Mission Control policy blocked command during static review.',
         'exit_code': 97, 'status': 'failed',
     }})
     assert event.payload['policy_violation'] is True

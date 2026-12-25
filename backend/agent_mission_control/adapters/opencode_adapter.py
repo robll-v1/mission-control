@@ -8,6 +8,8 @@ class OpenCodeAdapter(RunnerAdapter):
     name = 'opencode'
     executable = 'opencode'
     supports_reasoning = False
+    isolation_profile = 'project_config_disabled'
+    supports_untrusted_pr = False
     doctor_timeout_sec = 15
     # OpenCode's background service cold-start can exceed 60s.
     probe_timeout_sec = 150
@@ -19,6 +21,15 @@ class OpenCodeAdapter(RunnerAdapter):
         # CLI receives no variant/reasoning flag at all.
         self.variant = eff if self.model else None
         self.reasoning = eff if self.model else None
+
+    def extra_env(self, *, task: Task | None = None) -> dict[str, str]:
+        # Disable untrusted repository opencode.json / .opencode/opencode.json
+        # overrides. Because `opencode run` may connect to a shared background
+        # server or expose non-read-only tools across versions, this adapter
+        # stays fail-closed (`supports_untrusted_pr = False`) for untrusted PRs.
+        return {
+            'OPENCODE_DISABLE_PROJECT_CONFIG': 'true',
+        }
 
     def probe_command(self) -> list[str] | None:
         return [resolve_executable('opencode'), 'run', '--format', 'json',

@@ -164,3 +164,25 @@ def test_patch_budget_water_filling_preserves_small_source_files():
     assert by_path['src/large.py']['truncated'] is True
     assert 'omitted hunks at lines: +360' in by_path['src/large.py']['patch']
     assert stats['saved_patch_chars'] > 500
+
+
+def test_context_compiler_keyword_heuristics_have_no_legacy_project_traces():
+    from agent_mission_control.core.context_compiler import PHRASE_HINTS, SPECIAL_KEYWORD_ALIASES
+
+    all_values = {
+        v
+        for mapping in (SPECIAL_KEYWORD_ALIASES, PHRASE_HINTS)
+        for vals in mapping.values()
+        for v in vals
+    }
+    all_keys = set(SPECIAL_KEYWORD_ALIASES) | set(PHRASE_HINTS)
+    for legacy in ('mo-service', 'main.go', 'logutil', 'lumberjack', 'usr1', 'sigusr1'):
+        assert legacy not in all_keys
+        assert legacy not in all_values
+
+    # Generic service & logging heuristics remain active and language-agnostic.
+    assert ContextCompiler._score_structure('backend/services/auth.py', ['service']) > 0
+    assert ContextCompiler._score_structure('cmd/api/server.go', ['service']) > 0
+    assert ContextCompiler._score_structure('src/logging/handler.py', ['log']) > 0
+    assert ContextCompiler._score_structure('cmd/api/main.go', ['sigusr1', 'usr1']) == 0
+    assert ContextCompiler._score_structure('pkg/misc/internal.go', ['log']) == 0

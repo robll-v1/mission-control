@@ -50,6 +50,8 @@ class CodexAdapter(RunnerAdapter):
     name = 'codex'
     executable = 'codex'
     supports_reasoning = True
+    isolation_profile = 'sandbox_read_only'
+    supports_untrusted_pr = True
     doctor_timeout_sec = 15
     probe_timeout_sec = 30
 

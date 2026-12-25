@@ -12,6 +12,30 @@ from . import common
 
 # ── doctor command ────────────────────────────────────────────────────
 
+def _adapter_isolation_info(backend_name: str) -> dict[str, object]:
+    """Return honest isolation tier metadata for a backend without running subprocesses."""
+    from agent_mission_control.adapters import get_adapter
+    from agent_mission_control.adapters.direct_api_adapter import DirectAPIAdapter
+
+    normalized = (backend_name or '').strip().lower()
+    if normalized in ('direct_api', 'direct-api'):
+        return {
+            'isolation_profile': DirectAPIAdapter.isolation_profile,
+            'supports_untrusted_pr': DirectAPIAdapter.supports_untrusted_pr,
+        }
+    try:
+        adapter = get_adapter(backend_name)
+    except KeyError:
+        return {
+            'isolation_profile': 'unknown',
+            'supports_untrusted_pr': False,
+        }
+    return {
+        'isolation_profile': str(getattr(adapter, 'isolation_profile', 'unisolated')),
+        'supports_untrusted_pr': bool(getattr(adapter, 'supports_untrusted_pr', False)),
+    }
+
+
 def cmd_doctor(args: argparse.Namespace) -> None:
     """Run non-LLM static probes against installed (or specified) agent CLIs."""
     from fastapi import HTTPException
@@ -35,9 +59,10 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             targets.append((cap.name, model or cfg.get('model'), reasoning or cfg.get('reasoning')))
 
     for name, b_model, b_reasoning in targets:
+        isolation = _adapter_isolation_info(name)
         try:
             res = check_agent(CheckAgentRequest(backend=name, model=b_model, reasoning=b_reasoning))
-            checks.append(res.model_dump())
+            checks.append({**res.model_dump(), **isolation})
         except HTTPException as exc:
             checks.append({
                 'ok': False,
@@ -48,6 +73,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
                 'message': str(exc.detail),
                 'model': b_model,
                 'reasoning': b_reasoning,
+                **isolation,
             })
 
     overall_ok = bool(checks) and all(bool(item.get('ok')) for item in checks)
@@ -68,8 +94,14 @@ def cmd_doctor(args: argparse.Namespace) -> None:
                 bname = item.get('backend', '')
                 bmodel = item.get('model') or 'CLI default'
                 breason = item.get('reasoning') or 'Model default'
+                iso_profile = item.get('isolation_profile') or 'unknown'
+                pr_label = (
+                    'untrusted-PR safe'
+                    if item.get('supports_untrusted_pr')
+                    else 'local-diff only (opt-in for PR)'
+                )
                 msg = item.get('message', '')
-                print(f'{mark} {bname} ({bmodel} · {breason}): {msg}')
+                print(f'{mark} {bname} ({bmodel} · {breason}) [{iso_profile} | {pr_label}]: {msg}')
 
     sys.exit(0 if overall_ok else 1)
 

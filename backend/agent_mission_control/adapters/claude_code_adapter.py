@@ -19,12 +19,16 @@ from agent_mission_control.core.command_guard import BLOCKED_MARKER, forbidden_c
 from agent_mission_control.core.models import Task
 
 _BASH_TOOL_NAMES = frozenset({'bash', 'shell', 'run_command', 'execute', 'terminal'})
+_READONLY_TOOLS = 'Read,Grep,Glob'
+_DISALLOWED_TOOLS = 'Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch'
 
 
 class ClaudeCodeAdapter(RunnerAdapter):
     name = 'claude-code'
     executable = 'claude'
     supports_reasoning = True
+    isolation_profile = 'readonly_isolated_config'
+    supports_untrusted_pr = True
     doctor_timeout_sec = 15
     probe_timeout_sec = 30
 
@@ -52,13 +56,31 @@ class ClaudeCodeAdapter(RunnerAdapter):
 
     def make_command(self, *, task: Task, prompt: str) -> list[str]:
         work_dir = task.worktree_path or task.repo_path
+        # Strict read-only + project-config isolation while preserving user
+        # OAuth/keychain credentials (intentionally NOT --bare, which disables
+        # OAuth/keychain auth). Verified against real `claude` CLI:
+        # - `--permission-mode dontAsk`: fail-closed on any unapproved tool
+        # - `--setting-sources user`: blocks repo `.claude/settings*.json` and project hooks
+        # - `--strict-mcp-config`: blocks repo `.mcp.json` (and unconfigured MCP servers)
+        # - `--disable-slash-commands`: blocks repo skills/commands
+        # - `--tools` / `--allowedTools` / `--disallowedTools`: read-only tools only
+        # - `--` separates variadic flags (`--add-dir`, `--tools`, ...) from `prompt`
         cmd = [
-            resolve_executable('claude'), '-p', prompt,
+            resolve_executable('claude'),
+            '-p',
             '--output-format', 'stream-json',
             '--verbose',
-            '--permission-mode', 'bypassPermissions',
+            '--permission-mode', 'dontAsk',
+            '--setting-sources', 'user',
+            '--strict-mcp-config',
+            '--disable-slash-commands',
+            '--tools', _READONLY_TOOLS,
+            '--allowedTools', _READONLY_TOOLS,
+            '--disallowedTools', _DISALLOWED_TOOLS,
             '--add-dir', work_dir,
             *self._selection_args(),
+            '--',
+            prompt,
         ]
         return cmd
 

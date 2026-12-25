@@ -25,10 +25,17 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 from uuid import uuid4
 
+from agent_mission_control.adapters import get_adapter as _get_registered_adapter
 from agent_mission_control.adapters.base import RunnerAdapter
 from agent_mission_control.core.backend_detector import BackendDetector
 from agent_mission_control.core.command_guard import prepare_static_review_env
-from agent_mission_control.core.config import UNSET, SettingsResolver
+from agent_mission_control.core.config import (
+    UNSET,
+    SettingsResolver,
+    UnsafePRBackendError,
+    ensure_pr_backend_safe,
+    is_unsafe_pr_backend_allowed,
+)
 from agent_mission_control.core.context_compiler import normalize_review_language
 from agent_mission_control.core.db import Database
 from agent_mission_control.core.mission_engine import MissionEngine
@@ -251,6 +258,7 @@ class _ActiveVerification:
     cross_model: bool
     selection_reason: str
     selection_note: str | None
+    allow_unsafe_pr_backend: bool | None = None
     started_at: float = field(default_factory=time.time)
     process: subprocess.Popen[str] | None = None
     cancel_requested: bool = False
@@ -273,6 +281,7 @@ class VerificationService:
         execution=None,
         adapter_factory: Callable[..., RunnerAdapter] | None = None,
         detect_all_fn: Callable[[], list[Any]] | None = None,
+        allow_unsafe_pr_backend: bool | None = None,
     ):
         self.db = db
         self.mission = mission
@@ -282,6 +291,7 @@ class VerificationService:
         self.execution = execution
         self.adapter_factory = adapter_factory
         self._detect_all = detect_all_fn or BackendDetector.detect_all
+        self.allow_unsafe_pr_backend = allow_unsafe_pr_backend
 
         self._lock = threading.Lock()
         self._active: dict[str, _ActiveVerification] = {}
@@ -350,6 +360,29 @@ class VerificationService:
                 else:
                     time.sleep(0.05 * (attempt + 1))
 
+    def _effective_allow_unsafe(self, override: bool | None) -> bool | None:
+        if override is not None:
+            return bool(override)
+        if self.allow_unsafe_pr_backend is not None:
+            return bool(self.allow_unsafe_pr_backend)
+        if self.execution is not None:
+            exec_flag = getattr(self.execution, 'allow_unsafe_pr_backend', None)
+            if exec_flag is not None:
+                return bool(exec_flag)
+        return None
+
+    def _inspect_adapter_for_safety(self, backend_name: str, repo_path: str) -> RunnerAdapter | None:
+        existing = self.adapters.get(backend_name)
+        if existing is not None:
+            return existing
+        if self.adapter_factory is not None:
+            settings = SettingsResolver.resolve(repo_path, round_agent=backend_name)
+            return self._build_adapter(settings)
+        try:
+            return _get_registered_adapter(backend_name)
+        except KeyError:
+            return None
+
     def start_verification(
         self,
         task_id: str,
@@ -360,6 +393,7 @@ class VerificationService:
         finding_ids: list[str] | None = None,
         language: str = 'en',
         timeout_sec: float = 180.0,
+        allow_unsafe_pr_backend: bool | None = None,
     ) -> dict[str, Any]:
         """Validate inputs, reserve the task slot, and start 1-pass Cold Falsification."""
         clean_lang = normalize_review_language(language)
@@ -376,7 +410,27 @@ class VerificationService:
         if requested_backend and requested_backend.lower() == 'auto':
             requested_backend = None
 
+        eff_allow_unsafe = self._effective_allow_unsafe(allow_unsafe_pr_backend)
         installed_names = [cap.name for cap in self._detect_all()]
+        if (
+            task.source_type == 'pull_request'
+            and requested_backend is None
+            and not is_unsafe_pr_backend_allowed(allow_unsafe_pr_backend=eff_allow_unsafe)
+        ):
+            safe_installed = [
+                name for name in installed_names
+                if bool(getattr(self._inspect_adapter_for_safety(name, task.repo_path), 'supports_untrusted_pr', False))
+            ]
+            if installed_names and not safe_installed:
+                raise UnsafePRBackendError(
+                    f'Refusing untrusted pull_request verification: detected backend(s) '
+                    f'({", ".join(installed_names)}) do not support untrusted PR isolation. '
+                    f'Use a PR-safe backend ("codex", "claude-code", or "direct-api"), or '
+                    f'explicitly opt in with --allow-unsafe-pr-backend / '
+                    f'allow_unsafe_pr_backend=True / AMC_ALLOW_UNSAFE_PR_BACKEND=1.'
+                )
+            installed_names = safe_installed
+
         selection = select_reviewer_backend(
             requested=requested_backend,
             exclude=primary_backend if requested_backend is None else None,
@@ -397,6 +451,15 @@ class VerificationService:
         )
         if resolved_settings.agent not in self.adapters and self.adapter_factory is None:
             raise RuntimeError(f'verifier backend adapter not found: {resolved_settings.agent}')
+        if task.source_type == 'pull_request':
+            adapter_for_check = self._inspect_adapter_for_safety(resolved_settings.agent, task.repo_path)
+            if adapter_for_check is None:
+                raise RuntimeError(f'verifier backend adapter not found: {resolved_settings.agent}')
+            ensure_pr_backend_safe(
+                task,
+                adapter_for_check,
+                allow_unsafe_pr_backend=eff_allow_unsafe,
+            )
 
         cross_model = resolved_settings.agent != primary_backend
         selection_note = selection.note
@@ -422,6 +485,7 @@ class VerificationService:
             cross_model=cross_model,
             selection_reason=selection.reason,
             selection_note=selection_note,
+            allow_unsafe_pr_backend=eff_allow_unsafe,
         )
 
         with self._lock:
@@ -492,6 +556,7 @@ class VerificationService:
         finding_ids: list[str] | None = None,
         language: str = 'en',
         timeout_sec: float = 180.0,
+        allow_unsafe_pr_backend: bool | None = None,
     ) -> dict[str, Any]:
         """Run 1-pass Cold Falsification synchronously with guaranteed timeout cancellation."""
         bounded_timeout = _validate_timeout_sec(timeout_sec)
@@ -503,6 +568,7 @@ class VerificationService:
             finding_ids=finding_ids,
             language=language,
             timeout_sec=bounded_timeout,
+            allow_unsafe_pr_backend=allow_unsafe_pr_backend,
         )
         ver_id = str(started.get('verification_id') or '')
         with self._lock:
@@ -657,6 +723,11 @@ class VerificationService:
         adapter = self._build_adapter(settings)
         if adapter is None:
             raise RuntimeError(f'verifier backend adapter not found: {settings.agent}')
+        ensure_pr_backend_safe(
+            task,
+            adapter,
+            allow_unsafe_pr_backend=active.allow_unsafe_pr_backend,
+        )
 
         effective_model = getattr(adapter, 'model', settings.model)
         effective_reasoning = (
@@ -716,9 +787,13 @@ class VerificationService:
 
             isolated_task = task.model_copy(update={'worktree_path': verify_wt, 'repo_path': verify_wt})
             cmd = adapter.make_command(task=isolated_task, prompt=prompt_text)
+            extra_env_fn = getattr(adapter, 'extra_env', None)
+            adapter_extra_env = extra_env_fn(task=isolated_task) if callable(extra_env_fn) else None
             env = prepare_static_review_env(
                 self.artifacts.task_dir(task.id) / 'policy-bin',
                 base_env=None,
+                backend=getattr(adapter, 'name', settings.agent),
+                extra_env=adapter_extra_env,
             )
 
             if active.cancel_requested:

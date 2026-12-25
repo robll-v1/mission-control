@@ -30,6 +30,7 @@ from agent_mission_control.core.finding_matcher import (
     compute_fingerprint,
     describe_finding,
     extract_code_symbols,
+    extract_content_tokens,
     findings_match,
     score_finding_pair,
 )
@@ -1674,5 +1675,383 @@ def test_deterministic_cross_agent_benchmark_precision_recall_and_zero_duplicate
         assert {f.id for f in f2} == {f.id for f in f1}
         assert all(f.status == FindingStatus.PERSISTENT for f in f2)
         assert all(f.first_round == 1 and f.last_round == 2 for f in f2)
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Pure-Chinese (Zero-ASCII) CJK Tokenization, Blind Jury & Cross-Round Suite
+# ---------------------------------------------------------------------------
+
+
+def _assert_zero_ascii_alnum(finding: ReviewFinding, label: str) -> None:
+    for field_name, text in (('summary', finding.summary), ('detail', finding.detail)):
+        assert not any(ch.isascii() and ch.isalnum() for ch in text), (
+            f'Expected zero ASCII tokens in {label}.{field_name}, got: {text!r}'
+        )
+
+
+def test_pure_cjk_tokenization_strips_review_stopwords_and_normalizes_variants():
+    # Stopwords and stopword-bridge bigrams are scrubbed cleanly.
+    toks_a = extract_content_tokens('此处代码逻辑存在问题可能导致缓存失效')
+    toks_b = extract_content_tokens('此处代码逻辑存在问题可能导致日志丢失')
+    for stop in ('存在', '问题', '导致', '可能', '需要', '代码', '文件', '逻辑', '处理', '在问', '题可', '能导', '码逻'):
+        assert stop not in toks_a
+        assert stop not in toks_b
+    assert toks_a & toks_b == set()
+    assert {'缓存', '失效'}.issubset(toks_a)
+    assert {'日志', '丢失'}.issubset(toks_b)
+
+    # 3-char CJK runs emit consistent 2-char bigrams so they intersect with longer runs.
+    assert {'空指', '指针'}.issubset(extract_content_tokens('空指针 崩溃'))
+    assert {'空指', '指针'}.issubset(extract_content_tokens('空指针异常导致崩溃'))
+
+    # Orthographic variant normalization: 泄露 -> 泄漏.
+    assert '泄漏' in extract_content_tokens('数据库连接打开后没有关闭引起句柄泄露')
+    assert '泄漏' in extract_content_tokens('未释放数据库连接导致资源泄漏')
+
+
+_PURE_CJK_POSITIVE_CORPUS: list[tuple[str, ReviewFinding, ReviewFinding]] = [
+    (
+        'db_connection_resource_leak_generic_bug',
+        ReviewFinding(
+            severity='high', category='bug', path='db.py', line=20,
+            summary='未释放数据库连接导致资源泄漏',
+            detail='异常路径返回前没有释放数据库连接。',
+        ),
+        ReviewFinding(
+            severity='high', category='bug', path='db.py', line=24,
+            summary='数据库连接打开后没有关闭引起句柄泄露',
+            detail='发生错误时未关闭数据库连接。',
+        ),
+    ),
+    (
+        'db_connection_resource_leak_empty_cat_adj_sev_8_lines',
+        ReviewFinding(
+            severity='high', category='', path='db.py', line=20,
+            summary='未释放数据库连接导致资源泄漏',
+            detail='异常分支返回前忘记释放连接。',
+        ),
+        ReviewFinding(
+            severity='medium', category='', path='db.py', line=28,
+            summary='数据库连接打开后没有关闭引起句柄泄露',
+            detail='长时间运行会耗尽数据库连接句柄。',
+        ),
+    ),
+    (
+        'order_rollback_state_integrity_empty_cat',
+        ReviewFinding(
+            severity='high', category='', path='order.py', line=40,
+            summary='余额扣减失败后未回滚订单状态',
+            detail='扣款失败时订单依然停留在已支付状态。',
+        ),
+        ReviewFinding(
+            severity='high', category='', path='order.py', line=43,
+            summary='扣款异常时订单状态没有回滚导致账实不符',
+            detail='余额扣减返回失败后订单保持已支付状态。',
+        ),
+    ),
+    (
+        'token_expiry_business_logic_without_defect_cues',
+        ReviewFinding(
+            severity='medium', category='logic', path='auth.py', line=50,
+            summary='令牌过期时间计算错误导致提前失效',
+            detail='将毫秒时间戳误当作秒参与过期时间比较。',
+        ),
+        ReviewFinding(
+            severity='medium', category='bug', path='auth.py', line=53,
+            summary='错误使用毫秒时间戳比较引起令牌提前过期',
+            detail='计算令牌有效期时单位换算失误，会话提前失效。',
+        ),
+    ),
+    (
+        'cache_invalidation_detail_anchored_without_defect_cues',
+        ReviewFinding(
+            severity='medium', category='', path='profile.py', line=60,
+            summary='缓存失效后未及时刷新过期条目',
+            detail='用户修改头像后旧缓存条目长期残留未清理，导致展示旧头像。',
+        ),
+        ReviewFinding(
+            severity='medium', category='', path='profile.py', line=65,
+            summary='修改用户头像时遗漏清理旧缓存',
+            detail='缓存条目未能同步刷新，用户继续读取到过期头像。',
+        ),
+    ),
+    (
+        'concurrency_shared_cache_generic_categories',
+        ReviewFinding(
+            severity='high', category='bug', path='cache.py', line=80,
+            summary='多协程同时修改共享缓存映射存在数据竞争',
+            detail='更新全局缓存字典时未加互斥锁保护。',
+        ),
+        ReviewFinding(
+            severity='medium', category='reliability', path='cache.py', line=86,
+            summary='并发读写全局缓存缺少互斥锁保护引发竞态',
+            detail='多个请求同时修改共享缓存时未上锁。',
+        ),
+    ),
+    (
+        'auth_idor_order_delete',
+        ReviewFinding(
+            severity='critical', category='security', path='orders.py', line=95,
+            summary='删除订单接口缺少权限校验允许越权操作',
+            detail='未验证当前登录用户是否为订单归属人即可直接删除他人订单。',
+        ),
+        ReviewFinding(
+            severity='high', category='', path='orders.py', line=100,
+            summary='订单删除功能未检查用户归属导致越权漏洞',
+            detail='普通用户可通过传入他人订单编号绕过访问控制完成删除。',
+        ),
+    ),
+    (
+        'path_traversal_archive_extract',
+        ReviewFinding(
+            severity='critical', category='security', path='archive.py', line=30,
+            summary='压缩包解压未校验文件路径存在目录穿越风险',
+            detail='攻击者可构造包含上级目录跳转的文件名覆盖系统任意文件。',
+        ),
+        ReviewFinding(
+            severity='high', category='correctness', path='archive.py', line=34,
+            summary='解压归档文件时缺少路径边界检查导致路径遍历',
+            detail='未限制解压目标路径在根目录范围内，可能写入越界文件。',
+        ),
+    ),
+    (
+        'null_deref_empty_query_result',
+        ReviewFinding(
+            severity='high', category='', path='users.py', line=50,
+            summary='查询结果为空时直接访问属性引发空指针崩溃',
+            detail='未判断查询返回值是否为空就直接读取用户邮箱。',
+        ),
+        ReviewFinding(
+            severity='high', category='', path='users.py', line=54,
+            summary='缺少空值检查直接解引用查询返回结果',
+            detail='记录不存在返回空值后直接读取属性会导致崩溃。',
+        ),
+    ),
+    (
+        'missing_line_on_one_juror_pure_cjk',
+        ReviewFinding(
+            severity='high', category='bug', path='db.py', line=20,
+            summary='未释放数据库连接导致资源泄漏',
+            detail='异常路径返回前没有释放数据库连接。',
+        ),
+        ReviewFinding(
+            severity='high', category='bug', path='db.py', line=None,
+            summary='数据库连接打开后没有关闭引起句柄泄露',
+            detail='发生错误时未关闭数据库连接。',
+        ),
+    ),
+]
+
+_PURE_CJK_NEGATIVE_CORPUS: list[tuple[str, ReviewFinding, ReviewFinding]] = [
+    (
+        'distinct_bugs_4_lines_apart_heavy_stopwords_same_generic_cat',
+        ReviewFinding(
+            severity='high', category='bug', path='app.py', line=20,
+            summary='此处代码逻辑存在问题可能导致缓存失效',
+            detail='文件处理过程中存在潜在问题，需要检查相关代码逻辑。',
+        ),
+        ReviewFinding(
+            severity='high', category='bug', path='app.py', line=24,
+            summary='此处代码逻辑存在问题可能导致日志丢失',
+            detail='文件处理逻辑存在问题，可能需要优化代码实现。',
+        ),
+    ),
+    (
+        'distinct_bugs_4_lines_apart_empty_cat_stopwords',
+        ReviewFinding(
+            severity='high', category='', path='app.py', line=20,
+            summary='文件处理逻辑存在问题可能导致连接超时',
+        ),
+        ReviewFinding(
+            severity='high', category='', path='app.py', line=24,
+            summary='文件处理逻辑存在问题可能导致权限错误',
+        ),
+    ),
+    (
+        'distinct_bugs_4_lines_apart_security_auth_vs_secrets',
+        ReviewFinding(
+            severity='high', category='security', path='app.py', line=20,
+            summary='未校验用户身份导致越权访问订单',
+        ),
+        ReviewFinding(
+            severity='high', category='security', path='app.py', line=24,
+            summary='错误日志中直接打印明文密钥造成敏感信息泄露',
+        ),
+    ),
+    (
+        'distinct_bugs_4_lines_apart_shared_db_conn_noun_only',
+        ReviewFinding(
+            severity='high', category='bug', path='db.py', line=20,
+            summary='数据库连接超时时间设置过短导致频繁断开',
+        ),
+        ReviewFinding(
+            severity='high', category='bug', path='db.py', line=24,
+            summary='数据库连接池最大数量配置过大占用内存',
+        ),
+    ),
+    (
+        'distinct_bugs_4_lines_apart_shared_order_user_nouns',
+        ReviewFinding(
+            severity='high', category='bug', path='order.py', line=20,
+            summary='创建订单时未校验用户余额',
+            detail='用户余额不足时仍创建订单记录。',
+        ),
+        ReviewFinding(
+            severity='high', category='bug', path='order.py', line=24,
+            summary='取消订单后未退还用户积分',
+            detail='订单取消流程遗漏更新用户账户积分。',
+        ),
+    ),
+    (
+        'distinct_bugs_4_lines_apart_sqli_vs_resource_leak_empty_cat',
+        ReviewFinding(
+            severity='high', category='', path='db.py', line=10,
+            summary='拼接查询语句存在注入风险',
+        ),
+        ReviewFinding(
+            severity='high', category='', path='db.py', line=14,
+            summary='未关闭游标导致连接泄漏',
+        ),
+    ),
+    (
+        'distinct_bugs_4_lines_apart_pure_stopwords_only',
+        ReviewFinding(
+            severity='high', category='bug', path='app.py', line=10,
+            summary='代码逻辑存在潜在问题需要处理',
+        ),
+        ReviewFinding(
+            severity='high', category='bug', path='app.py', line=14,
+            summary='文件处理逻辑存在问题需要检查',
+        ),
+    ),
+    (
+        'distinct_bugs_4_lines_apart_three_shared_domain_nouns_different_defects',
+        ReviewFinding(
+            severity='high', category='bug', path='order.py', line=20,
+            summary='创建订单未记录用户下单时间',
+            detail='系统保存订单时未写入用户创建时间戳，影响对账。',
+        ),
+        ReviewFinding(
+            severity='high', category='bug', path='order.py', line=24,
+            summary='查询订单未校验用户超时时间',
+            detail='拉取订单列表时未判断用户会话超时时间，可能展示过期记录。',
+        ),
+    ),
+    (
+        'distinct_bugs_4_lines_apart_four_shared_nouns_conflicting_families',
+        ReviewFinding(
+            severity='high', category='bug', path='db.py', line=20,
+            summary='查询用户订单数据库连接直接拼接语句存在注入',
+            detail='用户订单查询未参数化导致语句注入。',
+        ),
+        ReviewFinding(
+            severity='high', category='bug', path='db.py', line=24,
+            summary='查询用户订单数据库连接打开后未释放引发泄漏',
+            detail='用户订单查询异常分支忘记关闭数据库连接。',
+        ),
+    ),
+]
+
+
+def test_pure_cjk_positive_blind_jury_consensus_and_cross_round_matching():
+    empty_diff = DiffRevisionState(set(), set(), {}, {}, True)
+    store = object.__new__(ReviewHistoryStore)
+    for name, fa, fb in _PURE_CJK_POSITIVE_CORPUS:
+        _assert_zero_ascii_alnum(fa, f'{name}.a')
+        _assert_zero_ascii_alnum(fb, f'{name}.b')
+
+        res_jury = score_finding_pair(fb, fa, same_snapshot=True)
+        res_xround = score_finding_pair(fb, fa, diff_state=empty_diff, same_snapshot=False)
+        assert res_jury.matched is True, f'Pure-CJK Blind Jury missed ({name}): {res_jury}'
+        assert res_xround.matched is True, f'Pure-CJK cross-round missed ({name}): {res_xround}'
+        assert jury_findings_match(fa, fb) is True
+
+        merged = merge_jury_findings('codex', [fa], 'claude-code', [fb])
+        assert len(merged) == 1, f'Expected 2/2 consensus merge for {name}, got {len(merged)}'
+        _canonical, jurors = merged[0]
+        assert set(jurors) == {'codex', 'claude-code'}
+
+        assert FindingTracker._match_score(fb, _tracked_from_rf(fa), empty_diff) >= MATCH_THRESHOLD
+        cmp = store.compare_findings([_stored_from_rf(fb)], previous_findings=[_stored_from_rf(fa)])
+        assert len(cmp['persistent']) == 1 and len(cmp['new']) == 0
+
+
+def test_pure_cjk_negative_anti_false_merge_blind_jury_and_cross_round():
+    empty_diff = DiffRevisionState(set(), set(), {}, {}, True)
+    store = object.__new__(ReviewHistoryStore)
+    for name, fa, fb in _PURE_CJK_NEGATIVE_CORPUS:
+        _assert_zero_ascii_alnum(fa, f'{name}.a')
+        _assert_zero_ascii_alnum(fb, f'{name}.b')
+
+        res_jury = score_finding_pair(fb, fa, same_snapshot=True)
+        res_xround = score_finding_pair(fb, fa, diff_state=empty_diff, same_snapshot=False)
+        assert res_jury.matched is False, f'Pure-CJK Blind Jury false merge ({name}): {res_jury}'
+        assert res_xround.matched is False, f'Pure-CJK cross-round false merge ({name}): {res_xround}'
+        assert jury_findings_match(fa, fb) is False
+
+        merged = merge_jury_findings('codex', [fa], 'claude-code', [fb])
+        assert len(merged) == 2, f'Expected 2 distinct findings for {name}, got {len(merged)}'
+        assert all(len(jurors) == 1 for _finding, jurors in merged)
+
+        assert FindingTracker._match_score(fb, _tracked_from_rf(fa), empty_diff) == 0.0
+        cmp = store.compare_findings([_stored_from_rf(fb)], previous_findings=[_stored_from_rf(fa)])
+        assert len(cmp['persistent']) == 0 and len(cmp['new']) == 1 and len(cmp['unverified']) == 1
+
+
+def test_pure_cjk_shifted_line_cross_round_tracks_while_same_snapshot_rejects(tmp_path):
+    r1_finding = ReviewFinding(
+        severity='high', category='bug', path='db.py', line=20,
+        summary='未释放数据库连接导致资源泄漏',
+        detail='异常路径返回前没有释放数据库连接。',
+    )
+    r2_finding = ReviewFinding(
+        severity='high', category='bug', path='db.py', line=55,
+        summary='数据库连接打开后没有关闭引起句柄泄露',
+        detail='发生错误时未关闭数据库连接。',
+    )
+    _assert_zero_ascii_alnum(r1_finding, 'shifted.r1')
+    _assert_zero_ascii_alnum(r2_finding, 'shifted.r2')
+
+    # On the exact same snapshot, 35 lines apart must NEVER merge.
+    jury_res = score_finding_pair(r2_finding, r1_finding, same_snapshot=True)
+    assert jury_res.matched is False
+    assert jury_res.reason == 'same_snapshot_distant_lines'
+
+    # Across rounds without diff hunks, pure-CJK semantic rescue preserves identity with 0 duplicates.
+    xround_res = score_finding_pair(r2_finding, r1_finding, same_snapshot=False)
+    assert xround_res.matched is True
+
+    db = Database(str(tmp_path / 'pure_cjk_xround.db'))
+    mission = MissionEngine(db)
+    task = mission.create_task(title='纯中文跨轮追踪', repo_path=str(tmp_path), backend='codex')
+    try:
+        run1 = Run(
+            task_id=task.id,
+            backend='codex',
+            round_index=1,
+            status='completed',
+            started_at=1.0,
+            ended_at=2.0,
+            review_result=ReviewResult(verdict=ReviewVerdict.CONCERNS, parse_mode='json', findings=[r1_finding]),
+        )
+        run2 = Run(
+            task_id=task.id,
+            backend='claude-code',
+            round_index=2,
+            status='completed',
+            started_at=3.0,
+            ended_at=4.0,
+            review_result=ReviewResult(verdict=ReviewVerdict.CONCERNS, parse_mode='json', findings=[r2_finding]),
+        )
+        db.save_run(run1)
+        db.save_run(run2)
+        f1 = FindingTracker.sync_round(db=db, task=task, run=run1)
+        f2 = FindingTracker.sync_round(db=db, task=task, run=run2)
+        assert len(f1) == 1 and len(f2) == 1
+        assert f2[0].id == f1[0].id
+        assert f2[0].fingerprint == f1[0].fingerprint
+        assert f2[0].status == FindingStatus.PERSISTENT
     finally:
         db.close()

@@ -44,6 +44,7 @@ def test_windows_shims_exist_for_every_blocked_command(tmp_path):
 
 
 def test_shim_exits_97_and_prints_the_marker(tmp_path):
+    assert BLOCKED_MARKER == 'Mission Control policy blocked command during static review.'
     env = prepare_static_review_env(str(tmp_path), base_env={'PATH': os.environ.get('PATH', '')})
     result = subprocess.run(
         'npm install', shell=True, env={**os.environ, 'PATH': env['PATH']},

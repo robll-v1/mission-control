@@ -3,12 +3,30 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import stat
 import tempfile
 from pathlib import Path
 
+_ACTION_REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]*$')
+_PACKAGE_VERSION_RE = re.compile(r'^[0-9][a-zA-Z0-9.!+_-]*$')
 
-CI_WORKFLOW = '''name: Agent Mission Control Review
+
+def render_ci_workflow(
+    *,
+    action_ref: str = 'main',
+    package_version: str = 'latest',
+) -> str:
+    """Render the GitHub Actions workflow YAML for Agent Mission Control reviews."""
+    if not isinstance(action_ref, str) or not action_ref or not _ACTION_REF_RE.fullmatch(action_ref) or '..' in action_ref or '//' in action_ref or action_ref.endswith('/'):
+        raise ValueError(f'Invalid GitHub Action ref: {action_ref!r}')
+    if not isinstance(package_version, str) or (package_version != 'latest' and not _PACKAGE_VERSION_RE.fullmatch(package_version)):
+        raise ValueError(
+            f'Invalid AMC package version (must be "latest" or a PyPI version): {package_version!r}'
+        )
+    ref = action_ref
+    version = package_version
+    return f'''name: Agent Mission Control Review
 
 'on':
   pull_request:
@@ -21,7 +39,7 @@ permissions:
   security-events: write
 
 concurrency:
-  group: amc-review-${{ github.event.pull_request.number }}
+  group: amc-review-${{{{ github.event.pull_request.number }}}}
   cancel-in-progress: true
 
 jobs:
@@ -35,25 +53,31 @@ jobs:
           persist-credentials: false
       - name: Run amc review and update the PR comment
         id: amc
-        uses: robll-v1/mission-control@v0.6.0
+        # Defaults to @main and version: 'latest' so reviews work out of the box.
+        # Once a release is tagged and published on PyPI, pin both to a release tag
+        # or commit SHA (for example: @v0.6.0 with version: '0.6.0').
+        uses: robll-v1/mission-control@{ref}
         continue-on-error: true
         with:
-          version: '0.6.0'
+          version: '{version}'
           backend: codex
           format: sarif
           post-comment: 'true'
           exit-code: 'true'
         env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_API_KEY: ${{{{ secrets.OPENAI_API_KEY }}}}
       - name: Upload SARIF to Code Scanning
-        if: ${{ !cancelled() && steps.amc.outputs.report-path != '' }}
+        if: ${{{{ !cancelled() && steps.amc.outputs.report-path != '' }}}}
         uses: github/codeql-action/upload-sarif@v4
         with:
-          sarif_file: ${{ steps.amc.outputs.report-path }}
+          sarif_file: ${{{{ steps.amc.outputs.report-path }}}}
       - name: Enforce the review result
-        if: ${{ !cancelled() && steps.amc.outcome == 'failure' }}
+        if: ${{{{ !cancelled() && steps.amc.outcome == 'failure' }}}}
         run: exit 1
 '''
+
+
+CI_WORKFLOW = render_ci_workflow()
 
 
 def _guard_workflow_path(path: Path) -> None:
@@ -94,7 +118,14 @@ def _guard_workflow_path(path: Path) -> None:
         raise ValueError(f'Refusing non-regular workflow path: {path}')
 
 
-def write_ci_workflow(path: Path, *, force: bool = False) -> None:
+def write_ci_workflow(
+    path: Path,
+    *,
+    force: bool = False,
+    action_ref: str = 'main',
+    package_version: str = 'latest',
+) -> None:
+    content = render_ci_workflow(action_ref=action_ref, package_version=package_version)
     _guard_workflow_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     _guard_workflow_path(path)
@@ -103,7 +134,7 @@ def write_ci_workflow(path: Path, *, force: bool = False) -> None:
     fd, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as stream:
-            stream.write(CI_WORKFLOW)
+            stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
         if force:
@@ -131,7 +162,7 @@ def write_ci_workflow(path: Path, *, force: bool = False) -> None:
                         f'Workflow already exists: {path}. Pass --force to overwrite it.'
                     ) from None
                 with os.fdopen(out_fd, 'w', encoding='utf-8', newline='\n') as out_stream:
-                    out_stream.write(CI_WORKFLOW)
+                    out_stream.write(content)
                     out_stream.flush()
                     os.fsync(out_stream.fileno())
     finally:

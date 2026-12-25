@@ -196,6 +196,8 @@ def main() -> None:
                           help='Post or update an idempotent sticky review comment on the target GitHub PR')
     review_p.add_argument('--dry-run', action='store_true',
                           help='With --post-comment, render the PR comment without posting to GitHub')
+    review_p.add_argument('--allow-unsafe-pr-backend', action='store_true',
+                          help='Allow reviewing an untrusted remote GitHub PR with a backend lacking strict read-only/config isolation')
 
     # doctor subcommand
     doctor_p = sub.add_parser('doctor', help='Run non-LLM static checks on installed agent CLIs and reasoning flags')

@@ -1132,8 +1132,8 @@ def test_codex_adapter_handles_malformed_usage_and_cancelled_command():
         'bash -lc "FOO=1 /usr/bin/python3 -m unittest"',
         "/bin/zsh -lc 'git status && uv run pytest'",
         '/usr/local/go/bin/go -C backend test ./...',
-        './mo-service --version',
-        '/opt/bin/mo-service',
+        './pytest --version',
+        '/opt/bin/python3',
         '2>/dev/null pytest -q',
     ],
 )
