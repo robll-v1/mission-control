@@ -7,6 +7,7 @@ import shutil
 from typing import Any
 
 from agent_mission_control.core import proc
+from agent_mission_control.core.finding_matcher import score_finding_pair
 from agent_mission_control.core.finding_tracker import compute_fingerprint
 from agent_mission_control.core.github_ingest import PULL_REQUEST_URL_RE
 
@@ -149,11 +150,42 @@ def render_review_comment(report_or_jury: Any, *, verification: dict | None = No
             if tracked_findings:
                 fid = str(_get(f, 'id', default='') or '')
                 fp = str(_get(f, 'fingerprint', default='') or '')
+                computed_fp = compute_fingerprint(
+                    str(_get(f, 'file_path', 'path', 'file', default='') or ''),
+                    str(_get(f, 'category', default='') or ''),
+                    str(_get(f, 'summary', 'title', default='') or ''),
+                )
                 if not fp:
-                    fp = compute_fingerprint(str(_get(f, 'path', default='') or ''),
-                                             str(_get(f, 'category', default='') or ''),
-                                             str(_get(f, 'summary', 'title', default='') or ''))
-                match = next((tf for tf in tracked_findings if (fid and str(_get(tf, 'id', default='')) == fid) or (fp and str(_get(tf, 'fingerprint', default='')) == fp)), None)
+                    fp = computed_fp
+                match = next(
+                    (
+                        tf for tf in tracked_findings
+                        if (fid and str(_get(tf, 'id', default='')) == fid)
+                        or (fp and str(_get(tf, 'fingerprint', default='')) == fp)
+                    ),
+                    None,
+                )
+                if match is None:
+                    f_line = _get(f, 'line_number', 'line', default=None)
+                    match = next(
+                        (
+                            tf for tf in tracked_findings
+                            if compute_fingerprint(
+                                str(_get(tf, 'file_path', 'path', 'file', default='') or ''),
+                                str(_get(tf, 'category', default='') or ''),
+                                str(_get(tf, 'summary', 'title', default='') or ''),
+                            ) == computed_fp
+                            and (f_line is None or _get(tf, 'line_number', 'line', default=None) == f_line)
+                        ),
+                        None,
+                    )
+                if match is None:
+                    best_score = 0.0
+                    for tf in tracked_findings:
+                        res = score_finding_pair(f, tf, same_snapshot=True)
+                        if res.matched and res.score > best_score:
+                            best_score = res.score
+                            match = tf
                 if match:
                     matched_status = _get(match, 'status', default=status)
                     status = getattr(matched_status, 'value', matched_status) if matched_status is not None else status

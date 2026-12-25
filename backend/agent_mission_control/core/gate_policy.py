@@ -180,10 +180,15 @@ def _value(finding: Any, key: str) -> Any:
     return finding.get(key) if isinstance(finding, Mapping) else getattr(finding, key, None)
 
 
-def _rule_matches(rule: SuppressionRule, detail: dict[str, Any]) -> bool:
+def _rule_matches(
+    rule: SuppressionRule,
+    detail: dict[str, Any],
+    candidate_fingerprints: Sequence[str] = (),
+) -> bool:
     path = normalize_path(detail['path'])
+    fps = candidate_fingerprints or (detail['fingerprint'],)
     return (
-        (rule.fingerprint is None or rule.fingerprint == detail['fingerprint'])
+        (rule.fingerprint is None or rule.fingerprint in fps)
         and (rule.path is None or (bool(path) and _matches(path, rule.path)))
         and (rule.category is None or rule.category.casefold() == detail['category'].casefold())
         and (rule.severity is None or rule.severity.casefold() == detail['severity'])
@@ -212,8 +217,19 @@ def evaluate_policy(
         path = str(_value(finding, 'path') or '')
         category = str(_value(finding, 'category') or '')
         summary = str(_value(finding, 'summary') or _value(finding, 'title') or '')
-        fingerprint = str(_value(finding, 'fingerprint') or '') or compute_fingerprint(path, category, summary)
-        status = statuses.get(fingerprint, _value(finding, 'status'))
+        persisted_fp = str(_value(finding, 'fingerprint') or '').strip()
+        computed_fp = compute_fingerprint(path, category, summary)
+        fingerprint = persisted_fp or computed_fp
+        candidate_fps = (
+            (persisted_fp, computed_fp)
+            if (persisted_fp and persisted_fp != computed_fp)
+            else (fingerprint,)
+        )
+        status = statuses.get(fingerprint)
+        if status is None and computed_fp != fingerprint:
+            status = statuses.get(computed_fp)
+        if status is None:
+            status = _value(finding, 'status')
         has_status_info = has_status_info or bool(status)
         detail = {
             'fingerprint': fingerprint,
@@ -224,7 +240,7 @@ def evaluate_policy(
             'line': _value(finding, 'line'),
             'status': status,
         }
-        match = next((rule for rule in rules if _rule_matches(rule, detail)), None)
+        match = next((rule for rule in rules if _rule_matches(rule, detail, candidate_fps)), None)
         if match is not None:
             suppressed.append({**detail, 'reason': match.reason, 'source': match.source})
         else:

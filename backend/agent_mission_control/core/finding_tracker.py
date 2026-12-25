@@ -29,10 +29,23 @@ import hashlib
 import re
 import time
 from collections import Counter
-from dataclasses import dataclass
-from difflib import SequenceMatcher
+from collections.abc import Callable
 
 from agent_mission_control.core.db import Database
+from agent_mission_control.core.finding_matcher import (
+    DiffRevisionState,
+    compute_fingerprint,
+    is_generic_category,
+    line_touches_hunks as _line_touches_hunks,
+    match_finding_lists,
+    normalize_category,
+    normalize_finding_path,
+    normalize_line as _normalize_line,
+    normalize_title,
+    project_old_line as _project_old_line,
+    same_hunk_pair as _same_hunk_pair,
+    score_finding_pair,
+)
 from agent_mission_control.core.models import (
     FindingStatus,
     ReviewFinding,
@@ -43,9 +56,6 @@ from agent_mission_control.core.models import (
 )
 from agent_mission_control.core.proc import run_text
 
-_NON_SLUG_RE = re.compile(r'[^a-z0-9]+')
-_TITLE_PUNCT_RE = re.compile(r'[^\w\s]', re.UNICODE)
-_WHITESPACE_RE = re.compile(r'\s+')
 _HUNK_HEADER_RE = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
 
 _OPEN_STATUSES = {
@@ -55,56 +65,6 @@ _OPEN_STATUSES = {
     FindingStatus.LIKELY_FIXED,
 }
 _SYNCABLE_VERDICTS = {ReviewVerdict.CLEAR, ReviewVerdict.CONCERNS}
-
-
-@dataclass
-class DiffRevisionState:
-    modified_files: set[str]
-    deleted_files: set[str]
-    renames: dict[str, str]  # old_path -> new_path
-    hunks_by_path: dict[str, list[tuple[int, int, int, int]]]
-    ranges_complete: bool
-
-
-def normalize_finding_path(path: str | None) -> str | None:
-    if not path:
-        return None
-    cleaned = str(path).strip().strip('`').replace('\\', '/')
-    while cleaned.startswith('./'):
-        cleaned = cleaned[2:]
-    cleaned = cleaned.lstrip('/') if cleaned.startswith('/a/') or cleaned.startswith('/b/') else cleaned
-    return cleaned or None
-
-
-def normalize_category(category: str | None) -> str:
-    if not category:
-        return ''
-    slug = _NON_SLUG_RE.sub('-', str(category).strip().lower()).strip('-')
-    return slug[:64]
-
-
-def normalize_title(title: str | None) -> str:
-    if not title:
-        return ''
-    cleaned = _TITLE_PUNCT_RE.sub(' ', str(title).lower())
-    cleaned = _WHITESPACE_RE.sub(' ', cleaned).strip()
-    return cleaned[:80]
-
-
-def compute_fingerprint(path: str | None, category: str | None, title: str | None) -> str:
-    norm_path = normalize_finding_path(path) or ''
-    norm_cat = normalize_category(category)
-    norm_title = normalize_title(title)
-    raw = f'{norm_path}|{norm_cat}|{norm_title}'
-    return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]
-
-
-def _normalize_line(line: int | None) -> int | None:
-    if line is None or isinstance(line, bool):
-        return None
-    if 1 <= line <= 2_147_483_647:
-        return int(line)
-    return None
 
 
 def diff_modified_ranges(
@@ -235,50 +195,6 @@ def diff_modified_ranges(
     return DiffRevisionState(modified_files, deleted_files, renames, hunks_by_path, True)
 
 
-def _line_touches_hunks(line: int, hunks: list[tuple[int, int, int, int]], *, window: int = 5) -> bool:
-    for old_start, old_count, _new_start, _new_count in hunks:
-        span_end = old_start + max(old_count, 1) - 1
-        if old_start - window <= line <= span_end + window:
-            return True
-    return False
-
-
-def _same_hunk_pair(
-    old_line: int | None,
-    new_line: int | None,
-    hunks: list[tuple[int, int, int, int]],
-    *,
-    window: int = 5,
-) -> bool:
-    if old_line is None or new_line is None:
-        return False
-    for old_start, old_count, new_start, new_count in hunks:
-        old_end = old_start + max(old_count, 1) - 1
-        new_end = new_start + max(new_count, 1) - 1
-        if (old_start - window <= old_line <= old_end + window) and (
-            new_start - window <= new_line <= new_end + window
-        ):
-            return True
-    return False
-
-
-def _project_old_line(old_line: int, hunks: list[tuple[int, int, int, int]]) -> int:
-    """Project a line from the old revision to its corresponding new line."""
-    delta = 0
-    for old_start, old_count, new_start, new_count in sorted(hunks):
-        old_end = old_start + old_count
-        if old_count == 0:
-            if old_start < old_line:
-                delta += new_count
-            continue
-        if old_line < old_start:
-            break
-        if old_line < old_end:
-            return new_start + min(old_line - old_start, max(new_count - 1, 0))
-        delta += new_count - old_count
-    return max(1, old_line + delta)
-
-
 def _is_syncable_run(run: Run) -> bool:
     """Only completed rounds with a real CLEAR/CONCERNS result may reconcile findings.
 
@@ -290,6 +206,84 @@ def _is_syncable_run(run: Run) -> bool:
     if run.review_result.parse_mode == 'none':
         return False
     return run.review_result.verdict in _SYNCABLE_VERDICTS
+
+
+def _collect_prior_revisions(
+    *,
+    db: Database,
+    task_id: str,
+    runs: list[Run],
+    current_run: Run | None = None,
+    fallback_prev_revision: str | None = None,
+) -> tuple[dict[int, str], str | None]:
+    """Collect per-round and chronologically latest prior revisions across Runs and Blind Juries.
+
+    Handles both new ``jury.completed`` events carrying ``jury_round`` and legacy
+    events without ``jury_round``, using event sequence numbers when available
+    and ``(effective_round, timestamp)`` ordering otherwise so newer Blind Jury
+    revisions are never overwritten by older Runs.
+    """
+    events = db.list_events(task_id)
+    run_seqs: dict[str, list[int]] = {}
+    for ev in events:
+        if ev.run_id:
+            run_seqs.setdefault(ev.run_id, []).append(ev.seq)
+
+    current_run_min_seq: int | None = None
+    if current_run is not None and current_run.id in run_seqs:
+        current_run_min_seq = min(run_seqs[current_run.id])
+
+    rev_by_round: dict[int, tuple[int | None, float, str]] = {}
+    candidates: list[tuple[int, int | None, float, str]] = []
+    max_prior_run_round = 0
+
+    for item in runs:
+        if not _is_syncable_run(item) or not item.review_revision:
+            continue
+        if current_run is not None and (item.round_index >= current_run.round_index or item.id == current_run.id):
+            continue
+        max_prior_run_round = max(max_prior_run_round, item.round_index)
+        seq = max(run_seqs[item.id]) if item.id in run_seqs else None
+        ts = float(item.ended_at or item.started_at or 0.0)
+        rev_by_round[item.round_index] = (seq, ts, item.review_revision)
+        candidates.append((item.round_index, seq, ts, item.review_revision))
+
+    for ev in events:
+        if ev.kind != 'jury.completed':
+            continue
+        if current_run_min_seq is not None and ev.seq >= current_run_min_seq:
+            continue
+        jury_rev = str(ev.payload.get('review_revision') or '').strip()
+        if not jury_rev:
+            continue
+        raw_round = ev.payload.get('jury_round')
+        jury_round = (
+            int(raw_round)
+            if (isinstance(raw_round, int) and not isinstance(raw_round, bool) and raw_round >= 1)
+            else None
+        )
+        ev_ts = float(ev.ts or 0.0)
+        if jury_round is not None:
+            existing = rev_by_round.get(jury_round)
+            if existing is None:
+                rev_by_round[jury_round] = (ev.seq, ev_ts, jury_rev)
+            else:
+                ext_seq, ext_ts, _ext_rev = existing
+                if (ext_seq is not None and ev.seq > ext_seq) or (ext_seq is None and ev_ts >= ext_ts):
+                    rev_by_round[jury_round] = (ev.seq, ev_ts, jury_rev)
+        eff_round = jury_round if jury_round is not None else max_prior_run_round
+        candidates.append((eff_round, ev.seq, ev_ts, jury_rev))
+
+    final_by_round = {r: rev for r, (_seq, _ts, rev) in rev_by_round.items()}
+    prev_completed_rev: str | None = fallback_prev_revision
+    if candidates:
+        if all(seq is not None for _r, seq, _ts, _rev in candidates):
+            best = max(candidates, key=lambda c: (c[1] or 0, c[0], c[2]))
+        else:
+            best = max(candidates, key=lambda c: (c[0], c[2], c[1] or 0))
+        prev_completed_rev = best[3]
+
+    return final_by_round, prev_completed_rev
 
 
 class FindingTracker:
@@ -321,72 +315,253 @@ class FindingTracker:
     ) -> float:
         """Compute match confidence between an incoming and existing finding.
 
-        Uses canonical ``(path, category, title)`` agreement weighted by line
-        proximity so duplicate titles in the same file (e.g. line 10 and line 90)
-        pair by line regardless of output order. Also handles git file renames.
+        Delegates to the shared ``core.finding_matcher`` kernel so cross-agent,
+        cross-language, rename, hunk-projection, and proximity scoring stay
+        consistent across FindingTracker, BlindJuryService, and ReviewHistoryStore.
         """
-        inc_path = normalize_finding_path(incoming.path)
-        ext_path = normalize_finding_path(existing.path)
-        renamed_to = diff_state.renames.get(ext_path) if ext_path else None
-        same_file = bool(inc_path and ext_path and (inc_path == ext_path or inc_path == renamed_to))
+        result = score_finding_pair(
+            incoming,
+            existing,
+            diff_state=diff_state,
+            same_snapshot=False,
+        )
+        return result.score if result.matched else 0.0
 
-        inc_line = _normalize_line(incoming.line)
-        ext_line = _normalize_line(existing.line)
-        hunks = diff_state.hunks_by_path.get(ext_path, []) if ext_path else []
-        projected_ext_line = _project_old_line(ext_line, hunks) if ext_line is not None and hunks else ext_line
-        line_diff = abs(inc_line - projected_ext_line) if (inc_line is not None and projected_ext_line is not None) else None
+    @staticmethod
+    def _reconcile_in_tx(
+        *,
+        db: Database,
+        task: Task,
+        incoming_list: list[ReviewFinding],
+        target_round: int,
+        synced_round_to_store: int | None,
+        now: float,
+        rev_by_round: dict[int, str],
+        prev_completed_rev: str | None,
+        get_diff: Callable[[str | None], DiffRevisionState],
+        reconcile_absent: bool = True,
+    ) -> tuple[list[TrackedFinding], list[TrackedFinding]]:
+        existing_list = db.list_findings(task.id)
+        assignments = match_finding_lists(
+            incoming_list,
+            existing_list,
+            diff_state_for_pair=lambda _inc_idx, ext_idx: get_diff(
+                rev_by_round.get(existing_list[ext_idx].last_round) or prev_completed_rev
+            ),
+            same_snapshot=False,
+        )
+        matched_inc: dict[int, int] = {inc_idx: ext_idx for inc_idx, ext_idx, _res in assignments}
+        matched_ext: set[int] = {ext_idx for _inc_idx, ext_idx, _res in assignments}
 
-        inc_cat = normalize_category(incoming.category)
-        ext_cat = normalize_category(existing.category)
-        same_cat = bool(inc_cat and ext_cat and inc_cat == ext_cat)
-        same_sev = incoming.severity.lower() == existing.severity.lower()
+        to_save: list[TrackedFinding] = []
+        used_fps = {ext.fingerprint for ext in existing_list}
+        tracked_for_incoming: dict[int, TrackedFinding] = {}
 
-        inc_base_fp = compute_fingerprint(inc_path, inc_cat, incoming.summary)
-        ext_base_fp = compute_fingerprint(ext_path, ext_cat, existing.title)
-        renamed_base_fp = compute_fingerprint(renamed_to, ext_cat, existing.title) if renamed_to else None
+        # 1. Update matched existing findings (preserving id, fingerprint, first_round).
+        for inc_idx, ext_idx in matched_inc.items():
+            inc = incoming_list[inc_idx]
+            ext = existing_list[ext_idx]
+            inc_path = normalize_finding_path(inc.path)
+            inc_line = _normalize_line(inc.line)
+            inc_cat = normalize_category(inc.category)
+            if not inc_cat or (
+                is_generic_category(inc_cat) and ext.category and not is_generic_category(ext.category)
+            ):
+                inc_cat = ext.category or inc_cat
 
-        # Tier 1: Exact canonical identity (same file or renamed file + category + title),
-        # weighted by line proximity so reordering duplicate titles never swaps identities.
-        if inc_base_fp == ext_base_fp or (renamed_base_fp is not None and inc_base_fp == renamed_base_fp):
-            if line_diff is not None:
-                return 10.0 - min(line_diff, 500) / 1000.0
-            return 9.8
+            loc_changed = False
+            prev_path = ext.previous_path
+            prev_line = ext.previous_line
+            if (inc_path and ext.path and inc_path != ext.path) or (
+                inc_line is not None and ext.line is not None and inc_line != ext.line
+            ):
+                loc_changed = True
+                prev_path = ext.path
+                prev_line = ext.line
 
-        if not same_file:
-            return 0.0
+            ext.category = inc_cat
+            ext.severity = inc.severity
+            ext.path = inc_path if inc_path is not None else ext.path
+            ext.line = inc_line if inc_line is not None else ext.line
+            ext.title = inc.summary
+            ext.detail = inc.detail or inc.summary
+            ext.last_round = max(ext.last_round, target_round)
+            ext.location_changed = loc_changed
+            ext.previous_path = prev_path
+            ext.previous_line = prev_line
+            ext.system_status = FindingStatus.PERSISTENT
+            ext.updated_at = now
 
-        in_same_hunk = _same_hunk_pair(ext_line, inc_line, hunks)
-        title_sim = SequenceMatcher(
-            None,
-            normalize_title(incoming.summary),
-            normalize_title(existing.title),
-        ).ratio()
+            if ext.user_status == FindingStatus.DISMISSED:
+                ext.status = FindingStatus.DISMISSED
+                ext.mentioned_after_dismiss = True
+                ext.reopened = False
+            elif ext.user_status == FindingStatus.RESOLVED:
+                ext.user_status = None
+                ext.status = FindingStatus.PERSISTENT
+                ext.reopened = True
+                ext.mentioned_after_dismiss = False
+            else:
+                ext.status = FindingStatus.PERSISTENT
+                ext.reopened = False
+                ext.mentioned_after_dismiss = False
 
-        # Rule A: Same file (or rename) + same explicit category + close line or same hunk or missing line
-        if same_cat and (line_diff is None or line_diff <= 15 or in_same_hunk):
-            proximity = 1.0 - (min(line_diff, 15) / 20.0) if line_diff is not None else 0.7
-            return 5.0 + proximity + (0.5 if same_sev else 0.0) + 0.5 * title_sim
+            to_save.append(ext)
+            tracked_for_incoming[inc_idx] = ext
 
-        # Rule B: Same file (or rename) + same severity + line window ±5 (cross-agent / cross-language)
-        if same_sev and line_diff is not None and line_diff <= 5:
-            if inc_cat and ext_cat and inc_cat != ext_cat:
-                return 0.0
-            return 3.0 + (1.0 - line_diff / 6.0) + 0.5 * title_sim
+        # 2. Insert brand-new findings from this round.
+        # Disambiguate duplicate (path, category, title) deterministically by line
+        # rather than array position so reordering never changes fingerprints.
+        unmatched_base_counts = Counter(
+            compute_fingerprint(incoming_list[i].path, incoming_list[i].category, incoming_list[i].summary)
+            for i in range(len(incoming_list))
+            if i not in matched_inc
+        )
+        for inc_idx, inc in enumerate(incoming_list):
+            if inc_idx in matched_inc:
+                continue
+            inc_path = normalize_finding_path(inc.path)
+            inc_line = _normalize_line(inc.line)
+            base_fp = compute_fingerprint(inc_path, inc.category, inc.summary)
+            if unmatched_base_counts[base_fp] > 1 and inc_line is not None:
+                fp = hashlib.sha256(f'{base_fp}:L{inc_line}'.encode('utf-8')).hexdigest()[:16]
+            else:
+                fp = base_fp
+            salt = 0
+            while fp in used_fps:
+                salt += 1
+                fp = hashlib.sha256(f'{base_fp}:r{target_round}:{inc_line or 0}:{salt}'.encode('utf-8')).hexdigest()[:16]
+            used_fps.add(fp)
+            created = TrackedFinding(
+                task_id=task.id,
+                fingerprint=fp,
+                category=normalize_category(inc.category),
+                severity=inc.severity,
+                path=inc_path,
+                line=inc_line,
+                title=inc.summary,
+                detail=inc.detail or inc.summary,
+                first_round=target_round,
+                last_round=target_round,
+                status=FindingStatus.NEW,
+                system_status=FindingStatus.NEW,
+                user_status=None,
+                location_changed=False,
+                reopened=False,
+                mentioned_after_dismiss=False,
+                created_at=now,
+                updated_at=now,
+            )
+            to_save.append(created)
+            tracked_for_incoming[inc_idx] = created
 
-        # Rule C: Same file (or rename) + same modified hunk + same severity
-        if in_same_hunk and same_sev:
-            if inc_cat and ext_cat and inc_cat != ext_cat:
-                return 0.0
-            return 2.5 + 0.5 * title_sim
+        # 3. Reconcile existing findings absent from this round -> likely_fixed or unverified.
+        if reconcile_absent:
+            for ext_idx, ext in enumerate(existing_list):
+                if ext_idx in matched_ext:
+                    continue
+                old_rev = rev_by_round.get(ext.last_round) or prev_completed_rev
+                diff_state = get_diff(old_rev)
+                code_modified = False
+                ext_path = normalize_finding_path(ext.path)
+                if ext_path:
+                    if ext_path in diff_state.deleted_files:
+                        code_modified = True
+                    elif ext_path in diff_state.modified_files:
+                        if ext.line is None or ext.line <= 0:
+                            code_modified = True
+                        elif not diff_state.ranges_complete:
+                            code_modified = True
+                        else:
+                            code_modified = _line_touches_hunks(ext.line, diff_state.hunks_by_path.get(ext_path, []))
 
-        # Rule D: Same file (or rename) + same severity + high title similarity (shifted by edits above)
-        if same_sev and title_sim >= 0.65:
-            if inc_cat and ext_cat and inc_cat != ext_cat:
-                return 0.0
-            proximity_bonus = (1.0 - min(line_diff, 200) / 200.0) * 0.2 if line_diff is not None else 0.0
-            return 2.0 + title_sim + proximity_bonus
+                next_system = FindingStatus.LIKELY_FIXED if code_modified else FindingStatus.UNVERIFIED
+                ext.system_status = next_system
+                ext.reopened = False
+                ext.updated_at = now
+                if ext.user_status is not None:
+                    ext.status = ext.user_status
+                else:
+                    ext.status = next_system
+                to_save.append(ext)
 
-        return 0.0
+        db.save_findings(to_save, task_id=task.id, synced_round=synced_round_to_store)
+        ordered_incoming = [tracked_for_incoming[i] for i in range(len(incoming_list))]
+        return ordered_incoming, db.list_findings(task.id)
+
+    @staticmethod
+    def sync_jury_findings(
+        *,
+        db: Database,
+        task: Task,
+        incoming_list: list[ReviewFinding],
+        review_revision: str | None,
+        reconcile_absent: bool = True,
+        now: float | None = None,
+        fallback_prev_revision: str | None = None,
+    ) -> tuple[list[TrackedFinding], list[TrackedFinding], int]:
+        """Reconcile Blind Jury merged findings through FindingTracker semantics.
+
+        Catches up any unsynced prior completed Runs first, matches merged
+        findings against existing tracked findings via the unified matcher
+        (preserving ``id``, ``fingerprint``, and ``first_round`` while updating
+        ``last_round``, location, and user-state transitions), and keeps
+        ``finding_sync_state`` consistent so neither prior nor subsequent normal
+        rounds are skipped or replayed. Returns ``(ordered_incoming, all_findings, jury_round)``.
+        """
+        with db.locked():
+            runs = db.list_runs(task.id)
+            FindingTracker.backfill_task_findings(db=db, task=task, rounds=runs)
+
+            max_syncable_run_round = max(
+                (item.round_index for item in runs if _is_syncable_run(item)),
+                default=0,
+            )
+            rev_by_round, prev_completed_rev = _collect_prior_revisions(
+                db=db,
+                task_id=task.id,
+                runs=runs,
+                current_run=None,
+                fallback_prev_revision=fallback_prev_revision,
+            )
+
+            existing_list = db.list_findings(task.id)
+            max_existing_round = max((ext.last_round for ext in existing_list), default=0)
+            synced_run_round = max_syncable_run_round if max_syncable_run_round > 0 else 0
+            # First review on a fresh task starts at round 1; subsequent passes increment cleanly.
+            if existing_list or max_syncable_run_round > 0:
+                target_round = max(max_existing_round, max_syncable_run_round) + 1
+            else:
+                target_round = 1
+
+            ts = now if now is not None else time.time()
+            diff_cache: dict[tuple[str | None, str | None], DiffRevisionState] = {}
+
+            def get_diff(old_rev: str | None) -> DiffRevisionState:
+                key = (old_rev, review_revision)
+                if key not in diff_cache:
+                    diff_cache[key] = diff_modified_ranges(task.repo_path, old_rev, review_revision)
+                return diff_cache[key]
+
+            for old_rev in {*rev_by_round.values(), prev_completed_rev}:
+                get_diff(old_rev)
+            for ext in existing_list:
+                get_diff(rev_by_round.get(ext.last_round) or prev_completed_rev)
+
+            with db.immediate_transaction():
+                ordered_incoming, all_findings = FindingTracker._reconcile_in_tx(
+                    db=db,
+                    task=task,
+                    incoming_list=incoming_list,
+                    target_round=target_round,
+                    synced_round_to_store=synced_run_round,
+                    now=ts,
+                    rev_by_round=rev_by_round,
+                    prev_completed_rev=prev_completed_rev,
+                    get_diff=get_diff,
+                    reconcile_absent=reconcile_absent,
+                )
+                return ordered_incoming, all_findings, target_round
 
     @staticmethod
     def sync_round(
@@ -447,13 +622,12 @@ class FindingTracker:
         if run.round_index <= db.get_synced_round(task.id):
             return db.list_findings(task.id)
 
-        rev_by_round: dict[int, str] = {}
-        prev_completed_rev: str | None = None
-        for item in runs:
-            if _is_syncable_run(item) and item.review_revision:
-                rev_by_round[item.round_index] = item.review_revision
-                if item.round_index < run.round_index:
-                    prev_completed_rev = item.review_revision
+        rev_by_round, prev_completed_rev = _collect_prior_revisions(
+            db=db,
+            task_id=task.id,
+            runs=runs,
+            current_run=run,
+        )
 
         curr_rev = run.review_revision
         existing_list = db.list_findings(task.id)
@@ -477,153 +651,19 @@ class FindingTracker:
         with db.immediate_transaction():
             if run.round_index <= db.get_synced_round(task.id):
                 return db.list_findings(task.id)
-            existing_list = db.list_findings(task.id)
-            # Build candidate match pairs and greedily assign highest-confidence 1-to-1 matches.
-            scored_pairs: list[tuple[float, int, int]] = []
-            for inc_idx, inc in enumerate(incoming_list):
-                for ext_idx, ext in enumerate(existing_list):
-                    ext_rev = rev_by_round.get(ext.last_round) or prev_completed_rev
-                    diff_state = get_diff(ext_rev)
-                    score = FindingTracker._match_score(inc, ext, diff_state)
-                    if score > 0.0:
-                        scored_pairs.append((score, inc_idx, ext_idx))
-
-            scored_pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
-            matched_inc: dict[int, int] = {}
-            matched_ext: set[int] = set()
-            for _score, inc_idx, ext_idx in scored_pairs:
-                if inc_idx in matched_inc or ext_idx in matched_ext:
-                    continue
-                matched_inc[inc_idx] = ext_idx
-                matched_ext.add(ext_idx)
-
-            to_save: list[TrackedFinding] = []
-            used_fps = {ext.fingerprint for ext in existing_list}
-
-            # 1. Update matched existing findings.
-            for inc_idx, ext_idx in matched_inc.items():
-                inc = incoming_list[inc_idx]
-                ext = existing_list[ext_idx]
-                inc_path = normalize_finding_path(inc.path)
-                inc_line = _normalize_line(inc.line)
-                inc_cat = normalize_category(inc.category) or ext.category
-
-                loc_changed = False
-                prev_path = ext.previous_path
-                prev_line = ext.previous_line
-                if (inc_path and ext.path and inc_path != ext.path) or (
-                    inc_line is not None and ext.line is not None and inc_line != ext.line
-                ):
-                    loc_changed = True
-                    prev_path = ext.path
-                    prev_line = ext.line
-
-                ext.category = inc_cat
-                ext.severity = inc.severity
-                ext.path = inc_path if inc_path is not None else ext.path
-                ext.line = inc_line if inc_line is not None else ext.line
-                ext.title = inc.summary
-                ext.detail = inc.detail or inc.summary
-                ext.last_round = run.round_index
-                ext.location_changed = loc_changed
-                ext.previous_path = prev_path
-                ext.previous_line = prev_line
-                ext.system_status = FindingStatus.PERSISTENT
-                ext.updated_at = now
-
-                if ext.user_status == FindingStatus.DISMISSED:
-                    ext.status = FindingStatus.DISMISSED
-                    ext.mentioned_after_dismiss = True
-                    ext.reopened = False
-                elif ext.user_status == FindingStatus.RESOLVED:
-                    ext.user_status = None
-                    ext.status = FindingStatus.PERSISTENT
-                    ext.reopened = True
-                    ext.mentioned_after_dismiss = False
-                else:
-                    ext.status = FindingStatus.PERSISTENT
-                    ext.reopened = False
-                    ext.mentioned_after_dismiss = False
-
-                to_save.append(ext)
-
-            # 2. Insert brand-new findings from this round.
-            # Disambiguate duplicate (path, category, title) deterministically by line
-            # rather than array position so reordering never changes fingerprints.
-            unmatched_base_counts = Counter(
-                compute_fingerprint(incoming_list[i].path, incoming_list[i].category, incoming_list[i].summary)
-                for i in range(len(incoming_list))
-                if i not in matched_inc
+            _ordered, all_findings = FindingTracker._reconcile_in_tx(
+                db=db,
+                task=task,
+                incoming_list=incoming_list,
+                target_round=run.round_index,
+                synced_round_to_store=run.round_index,
+                now=now,
+                rev_by_round=rev_by_round,
+                prev_completed_rev=prev_completed_rev,
+                get_diff=get_diff,
+                reconcile_absent=True,
             )
-            for inc_idx, inc in enumerate(incoming_list):
-                if inc_idx in matched_inc:
-                    continue
-                inc_path = normalize_finding_path(inc.path)
-                inc_line = _normalize_line(inc.line)
-                base_fp = compute_fingerprint(inc_path, inc.category, inc.summary)
-                if unmatched_base_counts[base_fp] > 1 and inc_line is not None:
-                    fp = hashlib.sha256(f'{base_fp}:L{inc_line}'.encode('utf-8')).hexdigest()[:16]
-                else:
-                    fp = base_fp
-                salt = 0
-                while fp in used_fps:
-                    salt += 1
-                    fp = hashlib.sha256(f'{base_fp}:r{run.round_index}:{inc_line or 0}:{salt}'.encode('utf-8')).hexdigest()[:16]
-                used_fps.add(fp)
-                to_save.append(
-                    TrackedFinding(
-                        task_id=task.id,
-                        fingerprint=fp,
-                        category=normalize_category(inc.category),
-                        severity=inc.severity,
-                        path=inc_path,
-                        line=inc_line,
-                        title=inc.summary,
-                        detail=inc.detail or inc.summary,
-                        first_round=run.round_index,
-                        last_round=run.round_index,
-                        status=FindingStatus.NEW,
-                        system_status=FindingStatus.NEW,
-                        user_status=None,
-                        location_changed=False,
-                        reopened=False,
-                        mentioned_after_dismiss=False,
-                        created_at=now,
-                        updated_at=now,
-                    )
-                )
-
-            # 3. Reconcile existing findings absent from this round -> likely_fixed or unverified.
-            for ext_idx, ext in enumerate(existing_list):
-                if ext_idx in matched_ext:
-                    continue
-                old_rev = rev_by_round.get(ext.last_round) or prev_completed_rev
-                diff_state = get_diff(old_rev)
-                code_modified = False
-                ext_path = normalize_finding_path(ext.path)
-                if ext_path:
-                    if ext_path in diff_state.deleted_files:
-                        code_modified = True
-                    elif ext_path in diff_state.modified_files:
-                        if ext.line is None or ext.line <= 0:
-                            code_modified = True
-                        elif not diff_state.ranges_complete:
-                            code_modified = True
-                        else:
-                            code_modified = _line_touches_hunks(ext.line, diff_state.hunks_by_path.get(ext_path, []))
-
-                next_system = FindingStatus.LIKELY_FIXED if code_modified else FindingStatus.UNVERIFIED
-                ext.system_status = next_system
-                ext.reopened = False
-                ext.updated_at = now
-                if ext.user_status is not None:
-                    ext.status = ext.user_status
-                else:
-                    ext.status = next_system
-                to_save.append(ext)
-
-            db.save_findings(to_save, task_id=task.id, synced_round=run.round_index)
-            return db.list_findings(task.id)
+            return all_findings
 
     @staticmethod
     def backfill_task_findings(

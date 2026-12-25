@@ -14,10 +14,16 @@ import os
 import re
 import subprocess
 import time
-from dataclasses import asdict, dataclass, field
-from difflib import SequenceMatcher
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+from agent_mission_control.core.finding_matcher import (
+    DiffRevisionState,
+    MATCH_THRESHOLD,
+    match_finding_lists,
+    score_finding_pair,
+)
 
 
 @dataclass
@@ -29,6 +35,7 @@ class StoredFinding:
     summary: str = ''
     fingerprint: str = ''  # computed for dedup
     category: str = ''
+    detail: str = ''
 
     def compute_fingerprint(self) -> str:
         """Generate fingerprint for fuzzy matching."""
@@ -189,10 +196,15 @@ class ReviewHistoryStore:
         previous_findings: list[StoredFinding] | None = None,
         *,
         mode: str | None = None,
+        diff_state: DiffRevisionState | None = None,
     ) -> dict[str, list[FindingStatus]]:
         """Compare new findings against previous to determine status.
 
-        Returns dict with keys: 'new', 'persistent', 'resolved'
+        Uses the unified ``core.finding_matcher`` kernel with globally optimal
+        1-to-1 assignment so cross-agent / cross-language / renamed findings
+        match accurately regardless of list ordering.
+
+        Returns dict with keys: 'new', 'persistent', 'unverified', 'resolved'.
         """
         if previous_findings is None:
             previous_findings = self.get_previous_findings(mode=mode)
@@ -209,15 +221,26 @@ class ReviewHistoryStore:
             'resolved': [],
         }
 
-        # Match new findings against previous
-        matched_previous = set()
+        assignments = match_finding_lists(
+            new_findings,
+            previous_findings,
+            diff_state=diff_state,
+            same_snapshot=False,
+        )
+        matched_new: dict[int, int] = {new_idx: prev_idx for new_idx, prev_idx, _res in assignments}
+        matched_previous: set[int] = set(matched_new.values())
 
-        for new_f in new_findings:
-            match_idx = self._find_best_match(new_f, previous_findings, matched_previous)
-            if match_idx is not None:
-                matched_previous.add(match_idx)
+        for new_idx, new_f in enumerate(new_findings):
+            prev_idx = matched_new.get(new_idx)
+            if prev_idx is not None:
+                prev_f = previous_findings[prev_idx]
+                matched_finding = (
+                    replace(new_f, fingerprint=prev_f.fingerprint)
+                    if (prev_f.fingerprint and '|' not in prev_f.fingerprint and prev_f.fingerprint != new_f.fingerprint)
+                    else new_f
+                )
                 result['persistent'].append(FindingStatus(
-                    finding=new_f,
+                    finding=matched_finding,
                     status='persistent',
                     since_round=0,  # caller can set this
                 ))
@@ -242,51 +265,38 @@ class ReviewHistoryStore:
         finding: StoredFinding,
         candidates: list[StoredFinding],
         excluded: set[int],
+        *,
+        diff_state: DiffRevisionState | None = None,
     ) -> int | None:
-        """Find best matching finding from candidates using fuzzy matching."""
+        """Find best matching finding from candidates via the unified matcher."""
         best_score = 0.0
         best_idx = None
-        threshold = 0.6  # minimum similarity to consider a match
 
         for idx, candidate in enumerate(candidates):
             if idx in excluded:
                 continue
 
-            score = self._similarity(finding, candidate)
-            if score > best_score and score >= threshold:
+            score = self._similarity(finding, candidate, diff_state=diff_state)
+            if score > best_score and score >= MATCH_THRESHOLD:
                 best_score = score
                 best_idx = idx
 
         return best_idx
 
-    def _similarity(self, a: StoredFinding, b: StoredFinding) -> float:
-        """Compute similarity score between two findings (0.0 - 1.0)."""
-        score = 0.0
-
-        # Same severity = 0.2
-        if a.severity.lower() == b.severity.lower():
-            score += 0.2
-
-        # Same file = 0.3
-        if a.path and b.path and a.path == b.path:
-            score += 0.3
-
-        # Close line numbers = 0.2
-        if a.line and b.line:
-            line_diff = abs(a.line - b.line)
-            if line_diff == 0:
-                score += 0.2
-            elif line_diff <= 5:
-                score += 0.15
-            elif line_diff <= 15:
-                score += 0.1
-
-        # Summary similarity = 0.3
-        if a.summary and b.summary:
-            ratio = SequenceMatcher(None, a.summary.lower(), b.summary.lower()).ratio()
-            score += 0.3 * ratio
-
-        return score
+    def _similarity(
+        self,
+        a: StoredFinding,
+        b: StoredFinding,
+        *,
+        diff_state: DiffRevisionState | None = None,
+    ) -> float:
+        """Compute normalized similarity score between two findings (0.0 - 1.0)."""
+        return score_finding_pair(
+            a,
+            b,
+            diff_state=diff_state,
+            same_snapshot=False,
+        ).score
 
     # ------------------------------------------------------------------
     # Fix verification (Layer 1: code change detection)
@@ -398,6 +408,7 @@ class ReviewHistoryStore:
                     'summary': f.summary,
                     'fingerprint': f.fingerprint,
                     **({'category': f.category} if f.category else {}),
+                    **({'detail': f.detail} if f.detail else {}),
                 }
                 for f in record.findings
             ],
@@ -414,6 +425,7 @@ class ReviewHistoryStore:
                 summary=f.get('summary', ''),
                 fingerprint=f.get('fingerprint', ''),
                 category=f.get('category', ''),
+                detail=f.get('detail', ''),
             )
             for f in d.get('findings', [])
         ]

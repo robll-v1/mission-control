@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from agent_mission_control.core.finding_matcher import score_finding_pair
 from agent_mission_control.core.finding_tracker import compute_fingerprint
 
 SARIF_SCHEMA_URI = 'https://json.schemastore.org/sarif-2.1.0.json'
@@ -351,16 +352,27 @@ def report_to_sarif(
     policy = getattr(report, 'policy', None)
     suppressed_by_fp = _policy_suppression_index(policy)
 
-    # Index tracked findings by fingerprint so we can attach exact falsification attestations.
+    # Index tracked findings by persisted fingerprint, id, and computed fallback
+    # so Round 2 findings after agent/language switches recover persisted fingerprints.
     tracked_by_fp: dict[str, Any] = {}
     tracked_by_id: dict[str, Any] = {}
-    for tf in tracked_findings or []:
+    tracked_by_computed_line: dict[tuple[str, int | None], Any] = {}
+    tracked_by_computed: dict[str, Any] = {}
+    tracked_list = list(tracked_findings or [])
+    for tf in tracked_list:
         fp = str(_get_field(tf, 'fingerprint', '') or '')
         if fp:
             tracked_by_fp[fp] = tf
         tid = str(_get_field(tf, 'id', '') or '')
         if tid:
             tracked_by_id[tid] = tf
+        tf_computed = compute_fingerprint(
+            str(_get_field(tf, 'path', '') or ''),
+            str(_get_field(tf, 'category', '') or ''),
+            str(_get_field(tf, 'title', '') or _get_field(tf, 'summary', '') or ''),
+        )
+        tracked_by_computed_line.setdefault((tf_computed, _get_field(tf, 'line', None)), tf)
+        tracked_by_computed.setdefault(tf_computed, tf)
 
     # Index verification attestations by finding_id as well (for callers without tracked_findings).
     ver_atts_by_fid: dict[str, list[dict[str, Any]]] = {}
@@ -384,17 +396,37 @@ def report_to_sarif(
         raw_line = _get_field(finding, 'line', None)
         summary = str(_get_field(finding, 'summary', '') or _get_field(finding, 'title', '') or '')
         detail = str(_get_field(finding, 'detail', '') or '')
-        fp = str(_get_field(finding, 'fingerprint', '') or '') or compute_fingerprint(
+        computed_fp = compute_fingerprint(
             str(raw_path or ''),
             raw_category,
             summary,
         )
+        explicit_fp = str(_get_field(finding, 'fingerprint', '') or '')
+        fp = explicit_fp or computed_fp
 
         # Gather attestations from tracked findings or direct verification dict
         attestations: list[Any] = list(_get_field(finding, 'attestations', None) or [])
         fid = str(_get_field(finding, 'id', '') or '')
-        matched_tf = tracked_by_id.get(fid) if fid else tracked_by_fp.get(fp)
+        matched_tf = (
+            tracked_by_id.get(fid)
+            if fid
+            else (
+                tracked_by_fp.get(fp)
+                or tracked_by_computed_line.get((computed_fp, raw_line))
+                or tracked_by_computed.get(computed_fp)
+            )
+        )
+        if matched_tf is None and tracked_list:
+            best_score = 0.0
+            for tf in tracked_list:
+                res = score_finding_pair(finding, tf, same_snapshot=True)
+                if res.matched and res.score > best_score:
+                    best_score = res.score
+                    matched_tf = tf
         if matched_tf is not None:
+            persisted_tf_fp = str(_get_field(matched_tf, 'fingerprint', '') or '')
+            if not explicit_fp and persisted_tf_fp:
+                fp = persisted_tf_fp
             tf_atts = list(_get_field(matched_tf, 'attestations', None) or [])
             if tf_atts:
                 attestations = tf_atts
@@ -423,8 +455,11 @@ def report_to_sarif(
         reviewer_suppression = _reviewer_suppression(finding) or _reviewer_suppression(matched_tf)
         if reviewer_suppression:
             result_entry['suppressions'] = [reviewer_suppression]
-        if fp in suppressed_by_fp:
-            policy_suppression = _policy_suppression(suppressed_by_fp[fp], finding)
+        supp_candidates = list(suppressed_by_fp.get(fp, []))
+        if computed_fp != fp and computed_fp in suppressed_by_fp:
+            supp_candidates.extend(suppressed_by_fp[computed_fp])
+        if supp_candidates:
+            policy_suppression = _policy_suppression(supp_candidates, finding)
             if policy_suppression:
                 result_entry.setdefault('suppressions', []).append(policy_suppression)
         results.append(result_entry)

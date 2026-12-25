@@ -167,6 +167,7 @@ def compute_round_disposition(
                 summary=f.summary,
                 fingerprint=compute_fingerprint(f.path, f.category, f.summary),
                 category=f.category,
+                detail=f.detail,
             )
             for f in raw_result.findings
         ]
@@ -177,7 +178,11 @@ def compute_round_disposition(
             if not f.fingerprint or '|' in f.fingerprint else f
             for f in previous_findings
         ]
-        comparison = store.compare_findings(new_stored, previous_findings=prior_stored)
+        comparison = store.compare_findings(
+            new_stored,
+            previous_findings=prior_stored,
+            diff_state=diff_state,
+        )
         new_list = list(comparison['new'])
         persistent_list = list(comparison['persistent'])
 

@@ -17,15 +17,12 @@ from __future__ import annotations
 
 import inspect
 import logging
-import re
 import shutil
 import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from difflib import SequenceMatcher
-from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -34,12 +31,13 @@ from agent_mission_control.core.backend_detector import BackendDetector
 from agent_mission_control.core.config import UNSET, SettingsResolver
 from agent_mission_control.core.context_compiler import ContextCompiler, normalize_review_language
 from agent_mission_control.core.db import Database
-from agent_mission_control.core.finding_tracker import (
-    compute_fingerprint,
+from agent_mission_control.core.finding_matcher import (
+    findings_match as _shared_findings_match,
+    is_generic_category,
+    match_finding_lists,
     normalize_category,
-    normalize_finding_path,
-    normalize_title,
 )
+from agent_mission_control.core.finding_tracker import FindingTracker
 from agent_mission_control.core.mission_engine import MissionEngine
 from agent_mission_control.core.models import (
     AttestationStance,
@@ -102,80 +100,30 @@ class _ActiveJury:
     error: str | None = None
 
 
-_CONTENT_STOPWORDS = frozenset({
-    'the', 'and', 'for', 'with', 'not', 'are', 'this', 'that', 'from', 'into',
-    'can', 'via', 'use', 'using', 'may', 'when', 'where', 'without', 'should',
-    'could', 'would', 'missing', 'potential', 'possible', 'issue', 'bug', 'error',
-    'problem', 'warning', 'check', 'code', 'line', 'file', 'function', 'method',
-})
-
-_GENERIC_CATEGORIES = frozenset({
-    '', 'general', 'other', 'bug', 'issue', 'security', 'style', 'quality',
-    'correctness', 'performance', 'maintainability', 'reliability', 'logic',
-})
-
-
-def _content_tokens(text: str) -> set[str]:
-    tokens = re.findall(r'[a-z0-9_]+', normalize_title(text))
-    return {tok for tok in tokens if len(tok) >= 3 and tok not in _CONTENT_STOPWORDS}
-
-
 def _findings_match(a: ReviewFinding, b: ReviewFinding) -> bool:
     """Determine whether two jurors independently reported the same underlying issue.
 
-    Both jurors inspect the exact same frozen snapshot commit, so distinct line
-    locations (> 10 lines apart when both cite line numbers) are never merged,
-    and nearby lines require semantic/token alignment rather than severity alone.
+    Routes through the unified ``core.finding_matcher`` kernel with
+    ``same_snapshot=True`` so both jurors inspecting the exact same frozen
+    snapshot commit never merge distinct distant locations, while still
+    handling cross-agent category drift, adjacent severity drift, and
+    cross-language code-symbol anchors.
     """
-    path_a = normalize_finding_path(a.path)
-    path_b = normalize_finding_path(b.path)
-    both_have_lines = (
-        a.line is not None and b.line is not None and int(a.line) > 0 and int(b.line) > 0
-    )
-    if path_a and path_b and path_a == path_b and both_have_lines:
-        if abs(int(a.line) - int(b.line)) > 10:
-            return False
-
-    fp_a = compute_fingerprint(path_a, a.category, a.summary)
-    fp_b = compute_fingerprint(path_b, b.category, b.summary)
-    if fp_a == fp_b:
-        return True
-
-    title_a = normalize_title(a.summary)
-    title_b = normalize_title(b.summary)
-    sim = SequenceMatcher(None, title_a, title_b).ratio() if (title_a and title_b) else 0.0
-    toks_a = _content_tokens(a.summary)
-    toks_b = _content_tokens(b.summary)
-    shared = toks_a & toks_b
-    min_toks = min(len(toks_a), len(toks_b))
-    overlap_coeff = (len(shared) / min_toks) if min_toks > 0 else 0.0
-
-    if path_a and path_b and path_a == path_b:
-        line_close = (
-            both_have_lines
-            and abs(int(a.line) - int(b.line)) <= 10
-        )
-        cat_a = normalize_category(a.category)
-        cat_b = normalize_category(b.category)
-        specific_same_cat = bool(cat_a and cat_a == cat_b and cat_a not in _GENERIC_CATEGORIES)
-        if line_close:
-            if sim >= 0.45:
-                return True
-            if len(shared) >= 2 or (len(shared) >= 1 and overlap_coeff >= 0.45):
-                return True
-            if specific_same_cat and (len(shared) >= 1 or sim >= 0.30):
-                return True
-            return False
-        # Only allow file-level match without close lines when at least one juror omitted line numbers.
-        if not both_have_lines and (sim >= 0.65 or (len(shared) >= 2 and overlap_coeff >= 0.60)):
-            return True
-        return False
-
-    return not path_a and not path_b and (sim >= 0.75 or (len(shared) >= 2 and overlap_coeff >= 0.75))
+    return _shared_findings_match(a, b, same_snapshot=True)
 
 
 def _higher_severity(sev_a: str, sev_b: str) -> str:
     return sev_a if _SEVERITY_RANK.get(sev_a.lower(), 9) <= _SEVERITY_RANK.get(sev_b.lower(), 9) else sev_b
+
+
+def _preferred_category(cat_a: str, cat_b: str) -> str:
+    norm_a = normalize_category(cat_a)
+    norm_b = normalize_category(cat_b)
+    if norm_a and not is_generic_category(norm_a):
+        return cat_a
+    if norm_b and not is_generic_category(norm_b):
+        return cat_b
+    return cat_a or cat_b
 
 
 def merge_jury_findings(
@@ -185,27 +133,22 @@ def merge_jury_findings(
     findings_b: list[ReviewFinding],
 ) -> list[tuple[ReviewFinding, list[str]]]:
     """Pure cross-juror merge returning ``(canonical_finding, [reporting_jurors])``."""
+    assignments = match_finding_lists(findings_a, findings_b, same_snapshot=True)
+    match_for_a: dict[int, int] = {idx_a: idx_b for idx_a, idx_b, _res in assignments}
+    matched_b: set[int] = set(match_for_a.values())
     merged: list[tuple[ReviewFinding, list[str]]] = []
-    matched_b: set[int] = set()
 
-    for fa in findings_a:
-        best_idx: int | None = None
-        for idx_b, fb in enumerate(findings_b):
-            if idx_b in matched_b:
-                continue
-            if _findings_match(fa, fb):
-                best_idx = idx_b
-                break
-        if best_idx is not None:
-            matched_b.add(best_idx)
-            fb = findings_b[best_idx]
+    for idx_a, fa in enumerate(findings_a):
+        idx_b = match_for_a.get(idx_a)
+        if idx_b is not None:
+            fb = findings_b[idx_b]
             canonical = ReviewFinding(
                 severity=_higher_severity(fa.severity, fb.severity),
                 summary=fa.summary or fb.summary,
                 path=fa.path or fb.path,
                 line=fa.line if (fa.line and fa.line > 0) else fb.line,
                 detail=fa.detail if len(fa.detail or '') >= len(fb.detail or '') else fb.detail,
-                category=fa.category or fb.category,
+                category=_preferred_category(fa.category, fb.category),
             )
             merged.append((canonical, [juror_a, juror_b]))
         else:
@@ -877,45 +820,34 @@ class BlindJuryService:
             findings_b = list(outcome_b.result.findings) if outcome_b.result else []
             merged = merge_jury_findings(juror_a, findings_a, juror_b, findings_b)
 
-            # Persist merged findings into SQLite (reusing existing fingerprints when present)
+            # Reconcile merged findings through FindingTracker so prior findings
+            # match via the shared matcher (preserving id/fingerprint/first_round,
+            # updating last_round/status/location, and keeping finding_sync_state consistent).
             now = time.time()
-            existing_by_fp = {f.fingerprint: f for f in self.db.list_findings(task.id)}
-            tracked_to_save: list[TrackedFinding] = []
+            both_jurors_complete = (
+                outcome_a.error is None
+                and outcome_b.error is None
+                and outcome_a.result is not None
+                and outcome_b.result is not None
+                and outcome_a.result.verdict in {ReviewVerdict.CLEAR, ReviewVerdict.CONCERNS}
+                and outcome_b.result.verdict in {ReviewVerdict.CLEAR, ReviewVerdict.CONCERNS}
+            )
+            matched_tracked, _all_tracked, jury_round = FindingTracker.sync_jury_findings(
+                db=self.db,
+                task=task,
+                incoming_list=[rf for rf, _reps in merged],
+                review_revision=revision,
+                reconcile_absent=both_jurors_complete,
+                now=now,
+            )
+
             indep_attestations: list[FindingAttestation] = []
             consensus_ids: list[str] = []
             unique_a_findings: list[TrackedFinding] = []
             unique_b_findings: list[TrackedFinding] = []
-
             outcome_map = {juror_a: outcome_a, juror_b: outcome_b}
-            used_fps = set(existing_by_fp.keys())
 
-            for idx, (rf, reporters) in enumerate(merged):
-                fp = compute_fingerprint(rf.path, rf.category, rf.summary)
-                existing = existing_by_fp.get(fp)
-                if existing is not None:
-                    tf = existing
-                else:
-                    if fp in used_fps:
-                        fp = f'{fp[:12]}-{idx}'
-                    used_fps.add(fp)
-                    tf = TrackedFinding(
-                        task_id=task.id,
-                        fingerprint=fp,
-                        category=rf.category,
-                        severity=rf.severity,
-                        path=normalize_finding_path(rf.path),
-                        line=rf.line if (rf.line and rf.line > 0) else None,
-                        title=rf.summary,
-                        detail=rf.detail or rf.summary,
-                        first_round=1,
-                        last_round=1,
-                        status=FindingStatus.NEW,
-                        system_status=FindingStatus.NEW,
-                        created_at=now,
-                        updated_at=now,
-                    )
-                    tracked_to_save.append(tf)
-
+            for (_rf, reporters), tf in zip(merged, matched_tracked):
                 is_consensus = len(reporters) >= 2
                 if is_consensus:
                     consensus_ids.append(tf.id)
@@ -947,8 +879,6 @@ class BlindJuryService:
                         )
                     )
 
-            if tracked_to_save:
-                self.db.save_findings(tracked_to_save)
             if indep_attestations:
                 self.db.save_attestations(indep_attestations)
 
@@ -1050,6 +980,7 @@ class BlindJuryService:
                 kind='jury.completed',
                 payload={
                     'jury_id': active.id,
+                    'jury_round': jury_round,
                     'jurors': [juror_a, juror_b],
                     'review_revision': revision,
                     'total_findings': len(merged),

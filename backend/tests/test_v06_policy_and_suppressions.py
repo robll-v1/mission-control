@@ -98,6 +98,34 @@ def test_amcignore_path_reason_and_fingerprint(tmp_path, isolated_config):
     assert [item["reason"] for item in outcomes.suppressed_findings] == ["fingerprint reason", "vendor code"]
 
 
+def test_fp_suppression_matches_persisted_fingerprint_and_recomputed_fallback(tmp_path, isolated_config):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    tracked = TrackedFinding(
+        task_id="t1",
+        fingerprint="persisted-r1-fp",
+        category="security",
+        severity="high",
+        path="src/notes.py",
+        line=28,
+        title="NoteStore.search 存在 SQL 注入风险",
+    )
+    recomputed = compute_fingerprint(tracked.path, tracked.category, tracked.title)
+    assert recomputed != tracked.fingerprint
+
+    # Matches persisted Round 1 fingerprint
+    (repo / ".amcignore").write_text("fp:persisted-r1-fp # stable across language switch\n", encoding="utf-8")
+    ev1 = evaluate_policy([tracked], fail_on="high", suppression_rules=load_suppression_rules(str(repo)))
+    assert ev1.gate_passed is True
+    assert ev1.suppressed_findings[0]["fingerprint"] == "persisted-r1-fp"
+
+    # Also matches recomputed Round 2 fingerprint as fallback
+    (repo / ".amcignore").write_text(f"fp:{recomputed} # recomputed fallback\n", encoding="utf-8")
+    ev2 = evaluate_policy([tracked], fail_on="high", suppression_rules=load_suppression_rules(str(repo)))
+    assert ev2.gate_passed is True
+    assert ev2.suppressed_findings[0]["reason"] == "recomputed fallback"
+
+
 def test_amcignore_rejects_symlink(tmp_path, isolated_config):
     repo = tmp_path / "repo"
     repo.mkdir()
