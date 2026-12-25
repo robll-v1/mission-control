@@ -52,29 +52,31 @@ jobs:
         shell: bash
         run: |
           python -c "
-          import app.cli
-          import app.api.app
-          import app.core.execution
-          import app.core.models
-          import app.core.context_compiler
-          import app.core.mission_engine
-          import app.core.db
-          import app.core.proc
-          import app.core.worktree
-          import app.core.validation
-          import app.core.path_filter
-          import app.core.presets
-          import app.adapters.opencode_adapter
-          import app.services.artifact_store
-          import app.services.blind_jury_service
-          import app.services.diff_service
-          import app.services.markdown_exporter
-          import app.services.pr_comment_service
-          import app.services.sarif_exporter
-          import app.services.stats_service
-          import app.services.summary_service
-          import app.services.verification_service
-          import app.mcp_server
+          import agent_mission_control.cli
+          import agent_mission_control.api.app
+          import agent_mission_control.core.execution
+          import agent_mission_control.core.models
+          import agent_mission_control.core.context_compiler
+          import agent_mission_control.core.mission_engine
+          import agent_mission_control.core.db
+          import agent_mission_control.core.proc
+          import agent_mission_control.core.worktree
+          import agent_mission_control.core.validation
+          import agent_mission_control.core.path_filter
+          import agent_mission_control.core.presets
+          import agent_mission_control.core.gate_policy
+          import agent_mission_control.core.command_guard
+          import agent_mission_control.adapters.opencode_adapter
+          import agent_mission_control.services.artifact_store
+          import agent_mission_control.services.blind_jury_service
+          import agent_mission_control.services.diff_service
+          import agent_mission_control.services.markdown_exporter
+          import agent_mission_control.services.pr_comment_service
+          import agent_mission_control.services.sarif_exporter
+          import agent_mission_control.services.stats_service
+          import agent_mission_control.services.summary_service
+          import agent_mission_control.services.verification_service
+          import agent_mission_control.mcp_server
           print('All modules imported successfully')
           "
         working-directory: backend

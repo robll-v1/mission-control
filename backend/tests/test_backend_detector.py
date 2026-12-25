@@ -11,8 +11,8 @@ from __future__ import annotations
 import json
 import sqlite3
 
-from app.core.backend_detector import BackendDetector
-from app.core.config import resolve_backend_config
+from agent_mission_control.core.backend_detector import BackendDetector
+from agent_mission_control.core.config import resolve_backend_config
 
 
 def _isolate_home(tmp_path, monkeypatch):
@@ -25,7 +25,7 @@ def _isolate_home(tmp_path, monkeypatch):
 
 
 def _only_cli(monkeypatch, installed: dict[str, str]):
-    import app.core.backend_detector as detector
+    import agent_mission_control.core.backend_detector as detector
 
     monkeypatch.setattr(detector.shutil, 'which', lambda name: installed.get(name))
 
@@ -235,7 +235,7 @@ def test_missing_cli_means_backend_absent(monkeypatch):
 def test_unknown_model_list_does_not_clear_explicit_config(tmp_path, monkeypatch, isolated_config):
     # The user has explicitly configured a model for a backend whose models we
     # cannot enumerate (claude-code). Detection returning [] must not affect it.
-    from app.core.config import save_global_config
+    from agent_mission_control.core.config import save_global_config
 
     save_global_config({'backend': {
         'default': 'claude-code',
@@ -412,7 +412,7 @@ def test_opencode_cli_keeps_multi_segment_ids_and_dedupes(tmp_path, monkeypatch)
 
 def test_detect_all_degrades_when_one_detector_crashes(monkeypatch):
     """One backend's unexpected crash must not sink the rest of detection."""
-    import app.core.backend_detector as detector
+    import agent_mission_control.core.backend_detector as detector
 
     _only_cli(monkeypatch, {'opencode': '/bin/opencode', 'codex': '/bin/codex'})
 

@@ -11,14 +11,14 @@ from pathlib import Path
 import pytest
 import yaml
 
-from app.services.hook_service import (
+from agent_mission_control.services.hook_service import (
     HOOK_BEGIN_MARKER,
     HOOK_END_MARKER,
     get_hook_status,
     install_pre_push_hook,
     uninstall_pre_push_hook,
 )
-from app.services.pr_comment_service import STICKY_MARKER, publish_pr_comment
+from agent_mission_control.services.pr_comment_service import STICKY_MARKER, publish_pr_comment
 
 
 @pytest.fixture(autouse=True)
@@ -163,7 +163,7 @@ def test_chained_hook_receives_stdin_args_and_propagates_failure(git_repo, tmp_p
 
 
 def test_cli_hook_json_commands(git_repo, isolated_config, monkeypatch, capsys):
-    from app import cli
+    from agent_mission_control import cli
 
     monkeypatch.setattr(sys, 'argv', ['amc', 'hook', 'install', '--repo', str(git_repo),
                                       '--preset', 'security', '--json'])
@@ -182,7 +182,7 @@ def test_cli_hook_json_commands(git_repo, isolated_config, monkeypatch, capsys):
 
 
 def test_init_ci_generation_force_and_yaml(tmp_path, isolated_config, monkeypatch):
-    from app import cli
+    from agent_mission_control import cli
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr('builtins.input', lambda *_: pytest.fail('CI init prompted for input'))

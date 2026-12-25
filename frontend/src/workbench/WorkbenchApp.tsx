@@ -1,12 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  computeOverflowResyncDelayMs,
-  mergeEventLists,
-  mergeStreamEvent,
-  parseStreamEventPayload,
-  shouldRefreshTaskOnEvent,
-} from '../eventStream'
-import {
   applyUpdatedFinding,
   computeFindingCounts,
   filterFindings,
@@ -16,7 +9,6 @@ import {
 } from '../findings'
 import {
   errorMessage,
-  labelFor,
   messages,
   otherLanguage,
   readStoredLanguage,
@@ -39,8 +31,8 @@ import {
 } from '../runSettings'
 import { StartTracker } from '../startTracker'
 import { ActivityFeed } from './ActivityFeed'
-import { api, formatElapsed, normalizeTaskDetail, repoBasename } from './api'
-import { FindingCard } from './FindingCard'
+import { api, repoBasename } from './api'
+import { copyTextToClipboard, downloadTaskExport } from './exportDownload'
 import {
   BrandMarkIcon,
   ChevronDownIcon,
@@ -54,53 +46,20 @@ import {
 } from './Icons'
 import { NewReviewModal } from './NewReviewModal'
 import { hasReadOnlySandbox, ProgressStepper, type PendingRoundSpec } from './ProgressStepper'
+import { RoundsStrip } from './RoundsStrip'
 import { RunRoundPopover } from './RunRoundPopover'
-import type { DiffResponse, EventRecord, ReviewRound, Task, TaskDetail, TaskDetailResponse } from './types'
+import type { DiffResponse, ReviewRound, TaskDetail } from './types'
+import { useTaskStream } from './useTaskStream'
+import { VerdictCard } from './VerdictCard'
 import { WorkbenchSettings } from './WorkbenchSettings'
 import { WorkbenchSidebar, type SidebarFilter } from './WorkbenchSidebar'
-import { ArtifactsTab, ChangesTab, ChecksTab } from './WorkbenchTabs'
+import { ArtifactsTab, ChangesTab, ChecksTab, FindingsTab } from './WorkbenchTabs'
 
 type TabKey = 'findings' | 'activity' | 'changes' | 'checks' | 'artifacts'
 type Notice = { tone: 'error' | 'info'; text: Localized }
 
-const SEVERITY_ORDER = ['critical', 'high', 'medium', 'low'] as const
-const FINDING_FILTERS: FindingFilter[] = [
-  'open',
-  'all',
-  'new',
-  'persistent',
-  'likely_fixed',
-  'unverified',
-  'resolved',
-  'dismissed',
-]
-
 function isRoundActive(status?: string | null): boolean {
   return status === 'ingesting' || status === 'running'
-}
-
-async function copyText(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text)
-      return true
-    } catch {
-      // Fallback below.
-    }
-  }
-  try {
-    const el = document.createElement('textarea')
-    el.value = text
-    el.style.position = 'fixed'
-    el.style.opacity = '0'
-    document.body.appendChild(el)
-    el.select()
-    const ok = document.execCommand('copy')
-    document.body.removeChild(el)
-    return ok
-  } catch {
-    return false
-  }
 }
 
 export function WorkbenchApp() {
@@ -108,9 +67,6 @@ export function WorkbenchApp() {
   const t = messages[language]
   const languageOffer = otherLanguage(language)
 
-  const [tasks, setTasks] = useState<Task[]>([])
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
-  const [detail, setDetail] = useState<TaskDetail | null>(null)
   const [repoFilter, setRepoFilter] = useState('')
   const [statusFilter, setStatusFilter] = useState<SidebarFilter>('all')
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
@@ -142,23 +98,26 @@ export function WorkbenchApp() {
   })
   const [notice, setNotice] = useState<Notice | null>(null)
 
-  const selectedTaskIdRef = useRef<string | null>(null)
-  selectedTaskIdRef.current = selectedTaskId
-  const listSeqRef = useRef(0)
+  const handleStreamError = useCallback((text: Localized) => {
+    setNotice({ tone: 'error', text })
+  }, [])
+
+  const {
+    tasks,
+    selectedTaskId,
+    activeDetail,
+    selectedTask,
+    setSelectedTaskId,
+    setDetail,
+    refreshTasks,
+    loadTask,
+    prependTask,
+    removeTask,
+  } = useTaskStream({ onError: handleStreamError })
+
   const startTrackerRef = useRef(new StartTracker())
-  const eventSourceRef = useRef<EventSource | null>(null)
-  const loadSeqByTaskRef = useRef<Map<string, number>>(new Map())
-  const activeLoadSeqByTaskRef = useRef<Map<string, number>>(new Map())
-  const streamEventsByTaskRef = useRef<Map<string, EventRecord[]>>(new Map())
-  const streamOverflowCutoffByTaskRef = useRef<Map<string, number>>(new Map())
-  const overflowResyncTimerByTaskRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
-  const overflowRetryAttemptByTaskRef = useRef<Map<string, number>>(new Map())
   const findingSeqRef = useRef<Map<string, number>>(new Map())
-  const effectiveSeqRef = useRef(0)
   const configSeqRef = useRef(0)
-  const loadTaskRef = useRef<(taskId: string, options?: { silent?: boolean; isOverflowResync?: boolean }) => Promise<void>>(
-    async () => {},
-  )
 
   useEffect(() => {
     document.documentElement.lang = language
@@ -170,158 +129,29 @@ export function WorkbenchApp() {
     storeLanguage(next)
   }
 
-  const clearOverflowResync = useCallback((taskId: string, opts?: { clearCutoff?: boolean }) => {
-    const timer = overflowResyncTimerByTaskRef.current.get(taskId)
-    if (timer !== undefined) {
-      clearTimeout(timer)
-      overflowResyncTimerByTaskRef.current.delete(taskId)
-    }
-    overflowRetryAttemptByTaskRef.current.delete(taskId)
-    if (opts?.clearCutoff) {
-      streamOverflowCutoffByTaskRef.current.delete(taskId)
-    }
-  }, [])
-
-  const scheduleOverflowResync = useCallback((taskId: string, opts?: { immediate?: boolean }) => {
-    if (overflowResyncTimerByTaskRef.current.has(taskId)) return
-    const attempt = overflowRetryAttemptByTaskRef.current.get(taskId) ?? 0
-    const delayMs = computeOverflowResyncDelayMs(attempt, Boolean(opts?.immediate))
-    overflowRetryAttemptByTaskRef.current.set(taskId, attempt + 1)
-    const timer = setTimeout(() => {
-      overflowResyncTimerByTaskRef.current.delete(taskId)
-      if (selectedTaskIdRef.current !== taskId) return
-      if ((streamOverflowCutoffByTaskRef.current.get(taskId) ?? 0) <= 0) return
-      if (activeLoadSeqByTaskRef.current.has(taskId)) return
-      void loadTaskRef.current(taskId, { silent: true, isOverflowResync: true })
-    }, delayMs)
-    overflowResyncTimerByTaskRef.current.set(taskId, timer)
-  }, [])
-
-  const refreshTasks = useCallback(async (options?: { silent?: boolean }) => {
-    const seq = ++listSeqRef.current
-    try {
-      const list = await api<Task[]>('/api/tasks')
-      if (listSeqRef.current !== seq) return
-      setTasks(list)
-      setSelectedTaskId((prev) => {
-        if (prev && list.some((item) => item.id === prev)) return prev
-        return list[0]?.id ?? null
-      })
-    } catch (err) {
-      if (listSeqRef.current !== seq) return
-      if (!options?.silent) {
-        setNotice({ tone: 'error', text: errorMessage(err, (m) => m.errors.loadReviews) })
-      }
-    }
-  }, [])
-
-  const loadTask = useCallback(
-    async (taskId: string, options?: { silent?: boolean; isOverflowResync?: boolean }) => {
-      const nextSeq = (loadSeqByTaskRef.current.get(taskId) ?? 0) + 1
-      loadSeqByTaskRef.current.set(taskId, nextSeq)
-      activeLoadSeqByTaskRef.current.set(taskId, nextSeq)
-      let needsOverflowRetry = false
-      let immediateOverflowRetry = false
-      try {
-        const raw = await api<TaskDetailResponse>(`/api/tasks/${taskId}`)
-        if (selectedTaskIdRef.current !== taskId || loadSeqByTaskRef.current.get(taskId) !== nextSeq) return
-        const data = normalizeTaskDetail(raw)
-        const rawMaxSeq = data.events.reduce((max, ev) => Math.max(max, ev.seq), 0)
-        const buffered = streamEventsByTaskRef.current.get(taskId) ?? []
-        const mergedBuf = buffered.length
-          ? mergeEventLists(data.events, data.importantEvents, buffered)
-          : { events: data.events, importantEvents: data.importantEvents, eventStats: data.eventStats }
-        const mergedDetail: TaskDetail = {
-          ...data,
-          events: mergedBuf.events,
-          importantEvents: mergedBuf.importantEvents,
-          eventStats: mergedBuf.eventStats,
-        }
-        setDetail((prev) => {
-          if (prev && prev.task.id === taskId && prev.events.length > 0) {
-            const withPrev = mergeEventLists(mergedDetail.events, mergedDetail.importantEvents, prev.events)
-            return {
-              ...mergedDetail,
-              events: withPrev.events,
-              importantEvents: withPrev.importantEvents,
-              eventStats: withPrev.eventStats,
-            }
-          }
-          return mergedDetail
-        })
-        const cutoff = streamOverflowCutoffByTaskRef.current.get(taskId) ?? 0
-        if (cutoff > 0) {
-          if (rawMaxSeq >= cutoff) {
-            clearOverflowResync(taskId, { clearCutoff: true })
-          } else {
-            needsOverflowRetry = true
-            immediateOverflowRetry = !options?.isOverflowResync
-          }
-        }
-      } catch (err) {
-        if (selectedTaskIdRef.current === taskId && (streamOverflowCutoffByTaskRef.current.get(taskId) ?? 0) > 0) {
-          needsOverflowRetry = true
-        }
-        if (selectedTaskIdRef.current !== taskId || loadSeqByTaskRef.current.get(taskId) !== nextSeq) return
-        if (!options?.silent) {
-          setNotice({ tone: 'error', text: errorMessage(err, (m) => m.errors.loadReview) })
-        }
-      } finally {
-        if (activeLoadSeqByTaskRef.current.get(taskId) === nextSeq) {
-          activeLoadSeqByTaskRef.current.delete(taskId)
-          if (
-            needsOverflowRetry &&
-            selectedTaskIdRef.current === taskId &&
-            (streamOverflowCutoffByTaskRef.current.get(taskId) ?? 0) > 0
-          ) {
-            scheduleOverflowResync(taskId, { immediate: immediateOverflowRetry })
-          }
-        }
-      }
-    },
-    [clearOverflowResync, scheduleOverflowResync],
-  )
-  loadTaskRef.current = loadTask
-
   const loadConfigMeta = useCallback(async () => {
     const seq = ++configSeqRef.current
     try {
-      const [detectRes, currentRes] = await Promise.all([
-        fetch('/api/config/detect'),
-        fetch('/api/config/current'),
+      const [detectRes, currentRes] = await Promise.allSettled([
+        api<{ backends: BackendCapability[] }>('/api/config/detect'),
+        api<{ config: SavedConfig }>('/api/config/current'),
       ])
       if (configSeqRef.current !== seq) return
-      if (detectRes.ok) {
-        const d = (await detectRes.json()) as { backends: BackendCapability[] }
-        if (configSeqRef.current === seq) setBackends(d.backends || [])
+      if (detectRes.status === 'fulfilled') {
+        setBackends(detectRes.value.backends || [])
       }
-      if (currentRes.ok) {
-        const c = (await currentRes.json()) as { config: SavedConfig }
-        if (configSeqRef.current === seq) setSavedConfig(c.config)
+      if (currentRes.status === 'fulfilled') {
+        setSavedConfig(currentRes.value.config)
       }
-    } catch {
-      // Non-blocking.
     } finally {
       if (configSeqRef.current === seq) setBackendsLoaded(true)
     }
   }, [])
 
   useEffect(() => {
-    void refreshTasks()
-    void loadConfigMeta()
-    const timer = window.setInterval(() => void refreshTasks({ silent: true }), 4000)
-    return () => window.clearInterval(timer)
-  }, [refreshTasks, loadConfigMeta])
-
-  useEffect(() => {
     if (!showSettings) void loadConfigMeta()
   }, [showSettings, loadConfigMeta])
 
-  const activeDetail = detail && detail.task.id === selectedTaskId ? detail : null
-  const selectedTask = useMemo(
-    () => tasks.find((item) => item.id === selectedTaskId) ?? activeDetail?.task ?? null,
-    [tasks, selectedTaskId, activeDetail?.task],
-  )
   const orderedRounds = useMemo(
     () => (activeDetail ? [...activeDetail.rounds].sort((a, b) => a.round_index - b.round_index) : []),
     [activeDetail],
@@ -346,19 +176,19 @@ export function WorkbenchApp() {
       setTaskEffective(null)
       return
     }
+    let cancelled = false
     const targetId = selectedTask.id
-    const reqSeq = ++effectiveSeqRef.current
     const params = new URLSearchParams()
     if (selectedTask.repo_path) params.set('repo_path', selectedTask.repo_path)
     if (selectedTask.backend) params.set('backend', selectedTask.backend)
-    fetch(`/api/config/effective?${params.toString()}`)
-      .then(async (res) => {
-        if (!res.ok) return
-        const data = (await res.json()) as EffectiveSettingsResponse
-        if (selectedTaskIdRef.current !== targetId || effectiveSeqRef.current !== reqSeq) return
-        setTaskEffective({ taskId: targetId, data })
+    api<EffectiveSettingsResponse>(`/api/config/effective?${params.toString()}`)
+      .then((data) => {
+        if (!cancelled) setTaskEffective({ taskId: targetId, data })
       })
       .catch(() => {})
+    return () => {
+      cancelled = true
+    }
   }, [selectedTask?.id, selectedTask?.repo_path, selectedTask?.backend, savedConfig])
 
   const activeTaskEffective =
@@ -384,76 +214,7 @@ export function WorkbenchApp() {
     setFindingFilter('open')
     setSeverityFilter('')
     setConfirmDelete(false)
-    void loadTask(selectedTaskId)
-  }, [selectedTaskId, loadTask])
-
-  useEffect(() => {
-    if (!selectedTaskId) return
-    eventSourceRef.current?.close()
-    const source = new EventSource(`/api/tasks/${selectedTaskId}/stream`)
-    eventSourceRef.current = source
-    let hadError = false
-
-    source.onopen = () => {
-      if (hadError) {
-        hadError = false
-        void loadTask(selectedTaskId, { silent: true })
-        void refreshTasks({ silent: true })
-      }
-    }
-
-    source.onmessage = (msg) => {
-      const parsed = parseStreamEventPayload(msg.data)
-      if (!parsed) {
-        void loadTask(selectedTaskId, { silent: true })
-        void refreshTasks({ silent: true })
-        return
-      }
-      const prevBuf = streamEventsByTaskRef.current.get(selectedTaskId) ?? []
-      if (!prevBuf.some((ev) => ev.seq === parsed.seq || ev.id === parsed.id)) {
-        const combined = [...prevBuf, parsed]
-        if (combined.length > 500) {
-          const evicted = combined.slice(0, combined.length - 500)
-          const evictedMax = evicted.reduce((max, ev) => Math.max(max, ev.seq), 0)
-          const prevCutoff = streamOverflowCutoffByTaskRef.current.get(selectedTaskId) ?? 0
-          streamOverflowCutoffByTaskRef.current.set(selectedTaskId, Math.max(prevCutoff, evictedMax))
-          streamEventsByTaskRef.current.set(selectedTaskId, combined.slice(-500))
-        } else {
-          streamEventsByTaskRef.current.set(selectedTaskId, combined)
-        }
-      }
-      setDetail((prev) => {
-        if (!prev || prev.task.id !== selectedTaskId) return prev
-        const merged = mergeStreamEvent(prev.events, prev.importantEvents, parsed)
-        if (!merged.changed) return prev
-        return {
-          ...prev,
-          events: merged.events,
-          importantEvents: merged.importantEvents,
-          eventStats: merged.eventStats,
-        }
-      })
-      if (shouldRefreshTaskOnEvent(parsed)) {
-        void loadTask(selectedTaskId, { silent: true })
-        void refreshTasks({ silent: true })
-      } else if (
-        (streamOverflowCutoffByTaskRef.current.get(selectedTaskId) ?? 0) > 0 &&
-        !activeLoadSeqByTaskRef.current.has(selectedTaskId)
-      ) {
-        scheduleOverflowResync(selectedTaskId)
-      }
-    }
-
-    source.onerror = () => {
-      hadError = true
-    }
-
-    return () => {
-      clearOverflowResync(selectedTaskId)
-      source.close()
-      if (eventSourceRef.current === source) eventSourceRef.current = null
-    }
-  }, [selectedTaskId, loadTask, refreshTasks, clearOverflowResync, scheduleOverflowResync])
+  }, [selectedTaskId])
 
   useEffect(() => {
     if (activeTab !== 'changes' || !selectedTaskId) return
@@ -584,7 +345,7 @@ export function WorkbenchApp() {
   }
 
   const handleCopyPrompt = async (prompt: string) => {
-    const ok = await copyText(prompt)
+    const ok = await copyTextToClipboard(prompt)
     setNotice(
       ok
         ? { tone: 'info', text: (m) => m.findings.copiedFixPrompt }
@@ -614,59 +375,15 @@ export function WorkbenchApp() {
     }
   }
 
-  const handleExportMarkdown = async () => {
+  const handleExportDownload = async (format: 'markdown' | 'sarif') => {
     if (!selectedTaskId) return
     try {
-      const response = await fetch(`/api/tasks/${encodeURIComponent(selectedTaskId)}/export/markdown?download=1`)
-      if (!response.ok) {
-        const text = await response.text()
-        let message = text
-        try {
-          const payload = JSON.parse(text) as { detail?: unknown }
-          if (typeof payload.detail === 'string') message = payload.detail
-        } catch {
-          // Keep non-JSON error text as-is.
-        }
-        throw new Error(message || `Request failed (${response.status})`)
-      }
-      const blobUrl = URL.createObjectURL(await response.blob())
-      const anchor = document.createElement('a')
-      anchor.href = blobUrl
-      anchor.download = `amc-review-${selectedTaskId.replace(/[^A-Za-z0-9_-]/g, '_')}.md`
-      document.body.append(anchor)
-      anchor.click()
-      anchor.remove()
-      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000)
+      await downloadTaskExport(selectedTaskId, format)
     } catch (err) {
-      setNotice({ tone: 'error', text: errorMessage(err, (m) => m.errors.exportMarkdown) })
-    }
-  }
-
-  const handleExportSarif = async () => {
-    if (!selectedTaskId) return
-    try {
-      const response = await fetch(`/api/tasks/${encodeURIComponent(selectedTaskId)}/export/sarif?download=1`)
-      if (!response.ok) {
-        const text = await response.text()
-        let message = text
-        try {
-          const payload = JSON.parse(text) as { detail?: unknown }
-          if (typeof payload.detail === 'string') message = payload.detail
-        } catch {
-          // Keep non-JSON error text as-is.
-        }
-        throw new Error(message || `Request failed (${response.status})`)
-      }
-      const blobUrl = URL.createObjectURL(await response.blob())
-      const anchor = document.createElement('a')
-      anchor.href = blobUrl
-      anchor.download = `amc-${selectedTaskId.replace(/[^A-Za-z0-9_-]/g, '_')}.sarif.json`
-      document.body.append(anchor)
-      anchor.click()
-      anchor.remove()
-      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000)
-    } catch (err) {
-      setNotice({ tone: 'error', text: errorMessage(err, (m) => m.errors.exportSarif) })
+      setNotice({
+        tone: 'error',
+        text: errorMessage(err, (m) => (format === 'markdown' ? m.errors.exportMarkdown : m.errors.exportSarif)),
+      })
     }
   }
 
@@ -679,13 +396,8 @@ export function WorkbenchApp() {
     const targetId = selectedTaskId
     try {
       await api(`/api/tasks/${targetId}`, { method: 'DELETE' })
-      listSeqRef.current += 1
       setConfirmDelete(false)
-      setTasks((prev) => prev.filter((item) => item.id !== targetId))
-      setDetail((prev) => (prev?.task.id === targetId ? null : prev))
-      if (selectedTaskIdRef.current === targetId) {
-        setSelectedTaskId(null)
-      }
+      removeTask(targetId)
       setNotice({ tone: 'info', text: (m) => m.workbench.deletedReview })
       await refreshTasks({ silent: true })
     } catch (err) {
@@ -1094,14 +806,14 @@ export function WorkbenchApp() {
                     <button
                       type="button"
                       className="wb-btn wb-btn-secondary wb-btn-sm"
-                      onClick={() => void handleExportMarkdown()}
+                      onClick={() => void handleExportDownload('markdown')}
                     >
                       {t.workbench.exportMarkdown}
                     </button>
                     <button
                       type="button"
                       className="wb-btn wb-btn-secondary wb-btn-sm"
-                      onClick={() => void handleExportSarif()}
+                      onClick={() => void handleExportDownload('sarif')}
                     >
                       {t.workbench.exportSarif}
                     </button>
@@ -1145,154 +857,22 @@ export function WorkbenchApp() {
                   />
                 )}
 
-                {orderedRounds.length > 0 && (
-                  <div className="wb-rounds-strip" aria-label={t.detail.rounds}>
-                    {orderedRounds.map((round) => {
-                      const v = round.review_result?.verdict
-                      const tone =
-                        round.status === 'running'
-                          ? 'accent'
-                          : round.status === 'aborted'
-                            ? 'neutral'
-                            : v === 'clear'
-                              ? 'ok'
-                              : v === 'concerns'
-                                ? 'warn'
-                                : v === 'failed' || round.status === 'failed'
-                                  ? 'error'
-                                  : 'neutral'
-                      const label =
-                        round.status === 'aborted'
-                          ? t.status.aborted
-                          : v
-                            ? labelFor(t.verdict, v)
-                            : labelFor(t.status, round.status)
-                      const dur = round.ended_at ? formatElapsed(round.ended_at - round.started_at) : null
-                      return (
-                        <div key={round.id} className={`wb-round-card ${round.id === latestRound?.id ? 'latest' : ''}`}>
-                          <div className="wb-round-card-top">
-                            <span className="wb-b wb-sm">{t.rounds.title(round.round_index)}</span>
-                            <span className={`wb-status-pill wb-tone-${tone}`}>{label}</span>
-                          </div>
-                          <div className="wb-xs wb-t2 wb-mono wb-truncate">
-                            {formatRoundSettingsLabel(round, backends, {
-                              cliDefault: t.settings.agentDefault,
-                              modelDefault: t.settings.modelDefault,
-                            })}
-                          </div>
-                          <div className="wb-round-card-foot wb-xs wb-t3">
-                            <span>{t.counts.findings(round.review_result?.finding_count ?? 0)}</span>
-                            {dur && <span>{dur}</span>}
-                          </div>
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
+                <RoundsStrip
+                  rounds={orderedRounds}
+                  latestRoundId={latestRound?.id}
+                  backends={backends}
+                  t={t}
+                />
 
-                {selectedTask.status === 'failed' ? (
-                  <div className="wb-card wb-verdict-card wb-verdict-failed">
-                    <div className="wb-verdict-head">
-                      <div>
-                        <span className="wb-status-pill wb-tone-error">{t.verdict.failed}</span>
-                        <span className="wb-sm wb-t2 wb-ml-sm">
-                          {t.workbench.failedAtStage(labelFor(t.stage, selectedTask.current_stage))}
-                        </span>
-                      </div>
-                      <div className="wb-verdict-actions">
-                        <button
-                          type="button"
-                          className="wb-btn wb-btn-secondary wb-btn-sm"
-                          disabled={isSelectedActive}
-                          onClick={() => void startRound(selectedTask.id)}
-                        >
-                          {t.workbench.retryRound}
-                        </button>
-                        <button
-                          type="button"
-                          className="wb-btn wb-btn-primary wb-btn-sm"
-                          disabled={isSelectedActive}
-                          onClick={() => void startRound(selectedTask.id, { forceModelDefault: true })}
-                        >
-                          {t.workbench.retryModelDefault}
-                        </button>
-                      </div>
-                    </div>
-                    <p className="wb-verdict-summary">
-                      {String(
-                        latestErrorEvent?.payload?.message ||
-                          latestErrorEvent?.payload?.error ||
-                          latestResult?.summary ||
-                          t.result.noSummary,
-                      )}
-                    </p>
-                  </div>
-                ) : selectedTask.status === 'aborted' ? (
-                  <div className="wb-card wb-verdict-card wb-verdict-neutral">
-                    <div className="wb-verdict-head">
-                      <span className="wb-status-pill wb-tone-neutral">{t.status.aborted}</span>
-                      <button
-                        type="button"
-                        className="wb-btn wb-btn-secondary wb-btn-sm"
-                        onClick={() => void startRound(selectedTask.id)}
-                      >
-                        {t.workbench.retryRound}
-                      </button>
-                    </div>
-                  </div>
-                ) : latestResult ? (
-                  <div className={`wb-card wb-verdict-card wb-verdict-${latestResult.verdict}`}>
-                    <div className="wb-verdict-head">
-                      <div className="wb-verdict-title-row">
-                        <span
-                          className={`wb-status-pill wb-tone-${
-                            latestResult.verdict === 'clear'
-                              ? 'ok'
-                              : latestResult.verdict === 'concerns'
-                                ? 'warn'
-                                : latestResult.verdict === 'failed'
-                                  ? 'error'
-                                  : 'neutral'
-                          }`}
-                        >
-                          {labelFor(t.verdict, latestResult.verdict)}
-                        </span>
-                        <span className="wb-sm wb-t2">
-                          {t.workbench.openCount(findingCounts.open)}
-                          {findingCounts.likely_fixed > 0
-                            ? ` · ${t.workbench.likelyFixedCount(findingCounts.likely_fixed)}`
-                            : ''}
-                        </span>
-                      </div>
-                      <div className="wb-sev-summary">
-                        {SEVERITY_ORDER.map((sev) => {
-                          const count = latestResult.severity_counts?.[sev] ?? 0
-                          if (!count) return null
-                          return (
-                            <span key={sev} className={`wb-sev-pill wb-sev-${sev}`}>
-                              {labelFor(t.severity, sev)} {count}
-                            </span>
-                          )
-                        })}
-                      </div>
-                    </div>
-                    {latestResult.summary && <p className="wb-verdict-summary">{latestResult.summary}</p>}
-                  </div>
-                ) : !isSelectedActive ? (
-                  <div className="wb-card wb-verdict-card wb-verdict-neutral">
-                    <div className="wb-verdict-head">
-                      <div>
-                        <span className="wb-status-pill wb-tone-neutral">
-                          {labelFor(t.stage, selectedTask.current_stage)}
-                        </span>
-                        <span className="wb-sm wb-t2 wb-ml-sm">
-                          {t.workbench.filesChanged(selectedTask.review_paths.length)}
-                        </span>
-                      </div>
-                    </div>
-                    <p className="wb-verdict-summary">{t.findings.noResultYet}</p>
-                  </div>
-                ) : null}
+                <VerdictCard
+                  task={selectedTask}
+                  latestResult={latestResult}
+                  latestErrorEvent={latestErrorEvent}
+                  findingCounts={findingCounts}
+                  isActive={isSelectedActive}
+                  t={t}
+                  onRetryRound={(opts) => void startRound(selectedTask.id, opts)}
+                />
 
                 <div className="wb-tabs-bar" role="tablist">
                   <button
@@ -1349,69 +929,22 @@ export function WorkbenchApp() {
 
                 <div className="wb-tab-panel">
                   {activeTab === 'findings' && (
-                    <div className="wb-findings-wrap">
-                      <div className="wb-findings-toolbar">
-                        <div className="wb-filter-pills">
-                          {FINDING_FILTERS.map((key) => {
-                            const count = findingCounts[key]
-                            if (key !== 'open' && key !== 'all' && count === 0 && findingFilter !== key) return null
-                            return (
-                              <button
-                                key={key}
-                                type="button"
-                                className={`wb-fpill ${findingFilter === key ? 'active' : ''}`}
-                                onClick={() => setFindingFilter(key)}
-                              >
-                                {t.findings.filter[key]}
-                                <span className="wb-fpill-count">{count}</span>
-                              </button>
-                            )
-                          })}
-                        </div>
-                        <select
-                          aria-label={t.workbench.allSeverities}
-                          className="wb-select wb-select-xs"
-                          value={severityFilter}
-                          onChange={(e) => setSeverityFilter(e.target.value)}
-                        >
-                          <option value="">{t.workbench.allSeverities}</option>
-                          {SEVERITY_ORDER.map((sev) => (
-                            <option key={sev} value={sev}>
-                              {labelFor(t.severity, sev)}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      {findingCounts.likely_fixed > 0 && (
-                        <p className="wb-xs wb-t2 wb-likely-legend">{t.workbench.likelyFixedLegend}</p>
-                      )}
-
-                      {visibleFindings.length === 0 ? (
-                        <div className="wb-empty-panel">
-                          {trackedFindings.length === 0
-                            ? latestResult
-                              ? t.findings.noneThisRound
-                              : t.findings.noResultYet
-                            : t.findings.noneMatchingFilter}
-                        </div>
-                      ) : (
-                        <div className="wb-findings-list">
-                          {visibleFindings.map((finding) => (
-                            <FindingCard
-                              key={finding.id}
-                              taskId={selectedTask.id}
-                              finding={finding}
-                              updating={updatingFindingIds.includes(finding.id)}
-                              t={t}
-                              onUpdateStatus={(fid, action) => void handleUpdateFinding(fid, action)}
-                              onCopyPrompt={(prompt) => void handleCopyPrompt(prompt)}
-                              onOpenInEditor={(path, line) => void handleOpenInEditor(path, line)}
-                            />
-                          ))}
-                        </div>
-                      )}
-                    </div>
+                    <FindingsTab
+                      taskId={selectedTask.id}
+                      trackedFindings={trackedFindings}
+                      visibleFindings={visibleFindings}
+                      findingCounts={findingCounts}
+                      findingFilter={findingFilter}
+                      severityFilter={severityFilter}
+                      hasLatestResult={Boolean(latestResult)}
+                      updatingFindingIds={updatingFindingIds}
+                      t={t}
+                      onChangeFindingFilter={setFindingFilter}
+                      onChangeSeverityFilter={setSeverityFilter}
+                      onUpdateFinding={(fid, action) => void handleUpdateFinding(fid, action)}
+                      onCopyPrompt={(prompt) => void handleCopyPrompt(prompt)}
+                      onOpenInEditor={(path, line) => void handleOpenInEditor(path, line)}
+                    />
                   )}
 
                   {activeTab === 'activity' && (
@@ -1466,9 +999,7 @@ export function WorkbenchApp() {
         onClose={() => setShowNewModal(false)}
         onNotice={setNotice}
         onCreated={(task, startImmediately) => {
-          listSeqRef.current += 1
-          setTasks((prev) => [task, ...prev.filter((item) => item.id !== task.id)])
-          setSelectedTaskId(task.id)
+          prependTask(task)
           if (startImmediately) {
             void startRound(task.id, {
               customDraft: createRunDraft(task, undefined, savedConfig, null),

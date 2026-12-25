@@ -10,10 +10,10 @@ import sys
 
 import pytest
 
-from app.core.config import load_repo_config
-from app.core.proc import run_git, run_text
-from app.sdk import ReviewEngine
-from app.services.artifact_store import ArtifactStore
+from agent_mission_control.core.config import load_repo_config
+from agent_mission_control.core.proc import run_git, run_text
+from agent_mission_control.sdk import ReviewEngine
+from agent_mission_control.services.artifact_store import ArtifactStore
 
 
 NON_ASCII = 'em-dash — and 中文 and é'
@@ -53,7 +53,7 @@ def test_malformed_config_warns_and_falls_back(tmp_path, isolated_config, capsys
 
 
 def test_load_repo_config_does_not_mutate_defaults(tmp_path, isolated_config):
-    from app.core import config as config_module
+    from agent_mission_control.core import config as config_module
 
     cfg = load_repo_config(str(tmp_path))
     cfg['context']['candidate_files_limit'] = 999

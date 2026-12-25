@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the React frontend and sync its static bundle into backend/app/static/ui.
+"""Build the React frontend and sync its static bundle into backend/agent_mission_control/static/ui.
 
 Usage:
     python scripts/build_frontend.py              # run `npm run build` then sync
@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = ROOT / 'frontend'
 DIST_DIR = FRONTEND_DIR / 'dist'
-TARGET_DIR = ROOT / 'backend' / 'app' / 'static' / 'ui'
+TARGET_DIR = ROOT / 'backend' / 'agent_mission_control' / 'static' / 'ui'
 
 
 def _resolve_npm() -> str:

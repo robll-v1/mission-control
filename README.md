@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="#quick-start"><strong>Quick start</strong></a> &nbsp;&middot;&nbsp;
+  <a href="#more-ways-to-integrate"><strong>Integrations</strong></a> &nbsp;&middot;&nbsp;
   <a href="#why-not-just-ask-your-agent"><strong>Why cross-review</strong></a> &nbsp;&middot;&nbsp;
   <a href="#real-catch"><strong>Real catch</strong></a> &nbsp;&middot;&nbsp;
   <a href="#workbench-preview"><strong>Workbench</strong></a> &nbsp;&middot;&nbsp;
@@ -33,9 +34,9 @@
 
 ## Quick start
 
-Embed directly into your coding agent via **Skill + CLI** (fastest path), or launch the **local Web Workbench** (no Node.js required).
+Run a local cross-agent review before `git push` in **30 seconds** — either right inside your coding agent via **Agent Skill** or straight from your terminal via **zero-clone CLI** (`uvx`).
 
-### Option A: Agent Skill (embed in Claude Code / Codex / Cursor / OpenCode)
+### 1. From your coding agent (Agent Skill)
 
 ```bash
 npx skills add robll-v1/mission-control -g
@@ -47,9 +48,65 @@ Then ask your coding agent before `git push`:
 Use mission-control to cross-review my local changes before I push, fix any confirmed issues, and re-review round 2.
 ```
 
-The bundled skill ([`skills/mission-control/SKILL.md`](skills/mission-control/SKILL.md)) automatically picks a **different** installed CLI from the host agent (for example, Claude Code writes → Codex reviews), runs `amc review --format json` (falling back to `uvx` if `amc` is not installed globally), and loops cleanly until verified.
+The bundled skill ([`skills/mission-control/SKILL.md`](skills/mission-control/SKILL.md)) automatically picks a **different** installed CLI from your host agent (for example, Claude Code writes → Codex reviews), runs `amc review --format json` (falling back to `uvx` when `amc` is not installed globally), and loops cleanly until verified.
 
-### Option B: MCP Server (Claude Code / Cursor / Windsurf / Claude Desktop)
+### 2. From your terminal (zero-clone CLI)
+
+```bash
+# Cross-review uncommitted local changes without cloning or installing globally
+uvx agent-mission-control review --backend codex --reasoning high --format json --exit-code
+```
+
+Prefer a permanent local install?
+
+```bash
+pipx install agent-mission-control   # or: pip install agent-mission-control
+amc review --exit-code               # review local uncommitted changes (or pass a GitHub PR URL)
+amc doctor                           # non-LLM static check of installed agent flags & reasoning levels
+```
+
+<details>
+<summary>Try the 30-second synthetic demo repo or install from source</summary>
+
+```bash
+# 30-second demo with an intentional SQL injection in notes.py (see examples/first-review/README.md)
+python3 examples/first-review/make_demo_repo.py /tmp/amc-demo-notes
+amc review --repo /tmp/amc-demo-notes --format json --exit-code
+
+# Apply the fix (stays uncommitted) and re-review on another agent/reasoning
+python3 examples/first-review/make_demo_repo.py /tmp/amc-demo-notes --apply-fix
+amc review --repo /tmp/amc-demo-notes --backend codex --reasoning high --format json --exit-code
+```
+
+Contributor install from source:
+
+```bash
+git clone https://github.com/robll-v1/mission-control.git
+cd mission-control
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+pytest -q
+cd frontend && npm ci && npx tsc --noEmit && npm test && npm run build
+```
+
+</details>
+
+---
+
+## More ways to integrate
+
+Every interface shares the same local SQLite database and cross-process task leases, so reviews started in CLI, MCP, or a pre-push hook are immediately visible in the Web Workbench.
+
+| Integration | Entry / command | Best for |
+|---|---|---|
+| **MCP Server** | `claude mcp add mission-control -- uvx agent-mission-control mcp` | Native 7-tool review loop inside Claude Code, Cursor, Windsurf, or Claude Desktop |
+| **Local Web Workbench** | `uvx agent-mission-control start` (or `amc start`) | Visual multi-round triage, unified diffs, Cold Falsification, Blind Jury, Markdown/SARIF export (no Node.js needed) |
+| **Git pre-push hook** | `amc hook install --backend codex --base main` | Automatic local review gate before `git push` with safe hook chaining (`pre-push.amc-prev`) |
+| **GitHub Actions &amp; policy gates** | `amc init --ci` / `--fail-on high` / `.amcignore` | Automated PR review, SARIF Code Scanning, sticky PR comments, severity gates &amp; suppressions ([guide](docs/github-actions.md)) |
+| **Python SDK** | `from agent_mission_control.sdk import ReviewEngine` | Programmatic review pipelines and custom local workflows |
+
+<details>
+<summary><strong>MCP Server</strong> — 7 tools sharing local SQLite with the Workbench</summary>
 
 ```bash
 # Claude Code (one-liner)
@@ -69,59 +126,109 @@ Or add to `.mcp.json` / Cursor MCP config:
 }
 ```
 
-Exposes 7 tools (`check_agents`, `start_review`, `wait_review`, `verify_findings`, `run_blind_jury`, `update_finding`, `abort_review`) backed by your local CLIs and the same SQLite database as `amc start` (open the Web Workbench anytime to inspect the exact MCP tasks, diffs, 2/2 blind-jury consensus, and cross-model falsification evidence).
+Exposes 7 tools (`check_agents`, `start_review`, `wait_review`, `verify_findings`, `run_blind_jury`, `update_finding`, `abort_review`) backed by your local CLIs and the same SQLite database as `amc start` — open the Web Workbench anytime to inspect MCP tasks, diffs, 2/2 blind-jury consensus, and cross-model falsification evidence.
 
-### Option C: CLI or Local Web Workbench (zero-clone with `uvx`)
-
-```bash
-# Review uncommitted local changes (+ optional 1-pass Cold Falsification on a 2nd CLI)
-uvx agent-mission-control review --backend codex --reasoning high --verify-with auto --format json --exit-code
-
-# Or run a Same-Snapshot Blind Dual-Review Jury with a built-in preset (security, concurrency, api, performance, correctness)
-uvx agent-mission-control review --jury --preset security --format json --exit-code
-
-# Or export SARIF 2.1.0 atomically (supports --include/--exclude scoping) or post an idempotent sticky GitHub PR comment
-uvx agent-mission-control review --jury --exclude 'dist/**' --format sarif -o amc.sarif.json --exit-code
-uvx agent-mission-control review https://github.com/owner/repo/pull/123 --jury --post-comment --dry-run
-
-# Or inspect local multi-round review analytics / launch the local Web Workbench (bundled React UI, no Node.js needed)
-uvx agent-mission-control stats --here
-uvx agent-mission-control start
-```
-
-Prefer a permanent local install?
-
-```bash
-pipx install agent-mission-control   # or: pip install agent-mission-control
-amc review      # CLI review (--preset, --include/--exclude, --jury, --post-comment, --format sarif -o)
-amc stats       # Multi-round SQLite analytics (rounds, findings, falsification & 2/2 consensus rates)
-amc start       # Web workbench on 127.0.0.1 with Markdown & SARIF export (stop with `amc stop`)
-amc doctor      # Non-LLM static check of installed agent flags & reasoning levels
-```
+</details>
 
 <details>
-<summary>Try the 30-second synthetic demo repo or install from source</summary>
+<summary><strong>Local Web Workbench &amp; analytics</strong> — zero-Node bundled React UI</summary>
 
 ```bash
-# 30-second demo with an intentional SQL injection in notes.py
-python3 examples/first-review/make_demo_repo.py /tmp/amc-demo-notes
-amc review --repo /tmp/amc-demo-notes --format json --exit-code
-
-# Apply the fix (stays uncommitted) and re-review on another agent/reasoning
-python3 examples/first-review/make_demo_repo.py /tmp/amc-demo-notes --apply-fix
-amc review --repo /tmp/amc-demo-notes --backend codex --reasoning high
+uvx agent-mission-control start     # launches Workbench on http://127.0.0.1:8000 (stop with `amc stop`)
+uvx agent-mission-control stats --here
 ```
 
-Contributor install from source:
+- Browse multi-round cards, inline snippets, unified diffs, and Cold Falsification / Blind Jury attestations.
+- Export Markdown or SARIF 2.1.0 directly from the Workbench.
+- `amc stats [--here] [--json]` summarizes rounds, findings, falsification rates, and 2/2 blind-jury consensus from SQLite.
+
+</details>
+
+<details>
+<summary><strong>Git pre-push hook (<code>amc hook</code>) &amp; GitHub Actions (<code>amc init --ci</code>)</strong></summary>
 
 ```bash
-git clone https://github.com/robll-v1/mission-control.git
-cd mission-control
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
-pytest -q
-cd frontend && npm ci && npx tsc --noEmit && npm test && npm run build
+# Local pre-push hook (chains any existing hook as pre-push.amc-prev; skip once with AMC_SKIP_HOOK=1 git push)
+amc hook install --backend codex --base main --timeout 600
+amc hook status --json
+amc hook uninstall
+
+# Generate .github/workflows/amc-review.yml (reusable action + SARIF Code Scanning + sticky PR comment)
+amc init --ci
 ```
+
+See the full setup, permissions, action inputs, and SARIF / sticky PR comment guide in [`docs/github-actions.md`](docs/github-actions.md).
+
+</details>
+
+<details>
+<summary><strong>Policy gates (<code>--fail-on</code>, <code>--fail-on-new</code>), <code>.amcignore</code> suppressions &amp; advanced CLI</strong></summary>
+
+```bash
+# Severity gates & new-only gating
+amc review --fail-on high --fail-on-new --exit-code
+
+# Same-snapshot Blind Dual-Review Jury + built-in preset (security, concurrency, api, performance, correctness)
+amc review --jury --preset security --format json --exit-code
+
+# 1-pass Cold Falsification on a 2nd local CLI
+amc review --backend codex --verify-with auto --format json --exit-code
+
+# Atomic SARIF 2.1.0 export with glob scoping, or idempotent sticky GitHub PR comment
+amc review --jury --include 'src/**' --exclude 'dist/**' --format sarif -o amc.sarif.json --exit-code
+amc review https://github.com/owner/repo/pull/123 --jury --post-comment --dry-run
+```
+
+Suppress known false positives or generated files in `.amcignore` at the repository root (path globs or persisted `fp:<fingerprint>` lines with `# reason` comments), or under `review.suppress` / `review.fail_on` in `.amc.yaml`:
+
+```text
+# Generated bundles
+dist/**
+# Accepted risk tracked in SEC-42
+fp:9f2c8b14a7d3e012 # Reviewed with security team
+```
+
+</details>
+
+<details>
+<summary><strong>Python SDK, configuration layers (<code>.amc.yaml</code>), storage paths &amp; docs</strong></summary>
+
+```python
+from agent_mission_control.sdk import ReviewEngine
+
+engine = ReviewEngine(language="en", backend="codex", reasoning="high")
+report = engine.review("/path/to/repo")
+for f in report.findings:
+    print(f"[{f.severity}] {f.path}:{f.line} — {f.summary}")
+```
+
+Configuration priority: `CLI flag (--model / --reasoning) > env (AMC_MODEL / AMC_REASONING) > repo .amc.yaml > global ~/.config/amc/config.yaml > agent default`.
+
+```yaml
+repo:
+  base_branch: main
+
+backend:
+  default: codex
+  codex:
+    model: gpt-6.1-terra
+    reasoning: high
+
+review:
+  fail_on: high
+
+validation:
+  default_mode: standard
+  checks:
+    tests:
+      command: pytest -q
+      modes: [standard, full]
+      required: true
+```
+
+Global config lives at `~/.config/amc/config.yaml` (honoring `XDG_CONFIG_HOME`). SQLite state (`amc.db`), artifacts (`runtime/`), and short-path isolated worktrees (`wt/<task_id>`) live in your OS application data directory (`~/Library/Application Support/amc` on macOS, `~/.local/share/amc` on Linux, `%APPDATA%\amc` on Windows), overridable via `AMC_DATA_DIR`.
+
+More reading: [architecture &amp; sequence diagrams](docs/architecture-and-sequence-diagrams.md) &middot; [local snapshot design](docs/local-review-design.md) &middot; [GitHub Actions &amp; hooks](docs/github-actions.md) &middot; [design history (archived)](docs/history/project-design-history.md)
 
 </details>
 
@@ -188,55 +295,6 @@ Default reasoning is always **`Model default`** (`null` — no reasoning flag pa
 | **License** | MIT | Proprietary | Proprietary | Open source |
 
 <sub>Based on public documentation; corrections welcome.</sub>
-
----
-
-## CLI, SDK &amp; Configuration
-
-```bash
-# CLI
-amc review [PR_URL] [--repo PATH] [--backend codex|claude-code|opencode|copilot] [--model MODEL] [--reasoning LEVEL] [--verify-with auto|BACKEND] [--jury [--jury-backends A,B]] [--include GLOB] [--exclude GLOB] [--focus TEXT] [--format markdown|json|sarif] [-o FILE] [--exit-code]
-amc start [--port 8000] [--no-browser]   # amc status / amc stop / amc doctor / amc init [--global]
-```
-
-```python
-from app.sdk import ReviewEngine
-
-engine = ReviewEngine(language="en", backend="codex", reasoning="high")
-report = engine.review("/path/to/repo")
-for f in report.findings:
-    print(f"[{f.severity}] {f.path}:{f.line} — {f.summary}")
-```
-
-<details>
-<summary>Configuration layers (<code>.amc.yaml</code>), storage paths &amp; architecture docs</summary>
-
-Priority: `CLI flag (--model / --reasoning) > env (AMC_MODEL / AMC_REASONING) > repo .amc.yaml > global ~/.config/amc/config.yaml > agent default`.
-
-```yaml
-repo:
-  base_branch: main
-
-backend:
-  default: codex
-  codex:
-    model: gpt-6.1-terra
-    reasoning: high
-
-validation:
-  default_mode: standard
-  checks:
-    tests:
-      command: pytest -q
-      modes: [standard, full]
-      required: true
-```
-
-Global config lives at `~/.config/amc/config.yaml` (honoring `XDG_CONFIG_HOME`). SQLite state, artifacts, and short-path isolated worktrees (`<data_dir>/wt/<task_id>`) live in your OS application data directory (`~/Library/Application Support/amc` on macOS, `~/.local/share/amc` on Linux, `%APPDATA%\amc` on Windows), overridable via `AMC_DATA_DIR`.
-
-More reading: [architecture &amp; sequence diagrams](docs/architecture-and-sequence-diagrams.md) &middot; [local snapshot design](docs/local-review-design.md) &middot; [project design history](docs/project-design-history.md)
-
-</details>
 
 ---
 

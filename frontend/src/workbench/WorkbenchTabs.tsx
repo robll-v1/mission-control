@@ -1,6 +1,118 @@
+import type { FindingAction, FindingCounts, FindingFilter, TrackedFinding } from '../findings'
 import { labelFor, type Messages } from '../i18n'
+import { FindingCard } from './FindingCard'
 import { FileDocIcon } from './Icons'
 import type { ArtifactEntry, CheckRun, DiffResponse } from './types'
+
+const SEVERITY_ORDER = ['critical', 'high', 'medium', 'low'] as const
+const FINDING_FILTERS: FindingFilter[] = [
+  'open',
+  'all',
+  'new',
+  'persistent',
+  'likely_fixed',
+  'unverified',
+  'resolved',
+  'dismissed',
+]
+
+export function FindingsTab({
+  taskId,
+  trackedFindings,
+  visibleFindings,
+  findingCounts,
+  findingFilter,
+  severityFilter,
+  hasLatestResult,
+  updatingFindingIds,
+  t,
+  onChangeFindingFilter,
+  onChangeSeverityFilter,
+  onUpdateFinding,
+  onCopyPrompt,
+  onOpenInEditor,
+}: {
+  taskId: string
+  trackedFindings: TrackedFinding[]
+  visibleFindings: TrackedFinding[]
+  findingCounts: FindingCounts
+  findingFilter: FindingFilter
+  severityFilter: string
+  hasLatestResult: boolean
+  updatingFindingIds: string[]
+  t: Messages
+  onChangeFindingFilter: (filter: FindingFilter) => void
+  onChangeSeverityFilter: (severity: string) => void
+  onUpdateFinding: (findingId: string, action: FindingAction) => void
+  onCopyPrompt: (prompt: string) => void
+  onOpenInEditor: (path: string, line?: number | null) => void
+}) {
+  return (
+    <div className="wb-findings-wrap">
+      <div className="wb-findings-toolbar">
+        <div className="wb-filter-pills">
+          {FINDING_FILTERS.map((key) => {
+            const count = findingCounts[key]
+            if (key !== 'open' && key !== 'all' && count === 0 && findingFilter !== key) return null
+            return (
+              <button
+                key={key}
+                type="button"
+                className={`wb-fpill ${findingFilter === key ? 'active' : ''}`}
+                onClick={() => onChangeFindingFilter(key)}
+              >
+                {t.findings.filter[key]}
+                <span className="wb-fpill-count">{count}</span>
+              </button>
+            )
+          })}
+        </div>
+        <select
+          aria-label={t.workbench.allSeverities}
+          className="wb-select wb-select-xs"
+          value={severityFilter}
+          onChange={(e) => onChangeSeverityFilter(e.target.value)}
+        >
+          <option value="">{t.workbench.allSeverities}</option>
+          {SEVERITY_ORDER.map((sev) => (
+            <option key={sev} value={sev}>
+              {labelFor(t.severity, sev)}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {findingCounts.likely_fixed > 0 && (
+        <p className="wb-xs wb-t2 wb-likely-legend">{t.workbench.likelyFixedLegend}</p>
+      )}
+
+      {visibleFindings.length === 0 ? (
+        <div className="wb-empty-panel">
+          {trackedFindings.length === 0
+            ? hasLatestResult
+              ? t.findings.noneThisRound
+              : t.findings.noResultYet
+            : t.findings.noneMatchingFilter}
+        </div>
+      ) : (
+        <div className="wb-findings-list">
+          {visibleFindings.map((finding) => (
+            <FindingCard
+              key={finding.id}
+              taskId={taskId}
+              finding={finding}
+              updating={updatingFindingIds.includes(finding.id)}
+              t={t}
+              onUpdateStatus={onUpdateFinding}
+              onCopyPrompt={onCopyPrompt}
+              onOpenInEditor={onOpenInEditor}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
 
 export function ChangesTab({
   diffData,

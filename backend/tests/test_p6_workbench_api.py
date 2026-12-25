@@ -9,17 +9,17 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from app.api import app as app_module
-from app.core.context_compiler import ContextCompiler
-from app.core.db import Database
-from app.core.execution import ExecutionService
-from app.core.mission_engine import MissionEngine
-from app.core.models import FindingStatus, TrackedFinding
-from app.core.validation import ValidationService
-from app.core.worktree import WorktreeManager
-from app.services import editor_service
-from app.services.artifact_store import ArtifactStore
-from app.services.diff_service import DiffService
+from agent_mission_control.api import app as app_module
+from agent_mission_control.core.context_compiler import ContextCompiler
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.execution import ExecutionService
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import FindingStatus, TrackedFinding
+from agent_mission_control.core.validation import ValidationService
+from agent_mission_control.core.worktree import WorktreeManager
+from agent_mission_control.services import editor_service
+from agent_mission_control.services.artifact_store import ArtifactStore
+from agent_mission_control.services.diff_service import DiffService
 
 
 # ── 1. Safe Open-in-Editor, Native Binary Rules & Bounded Snippets ───────
@@ -267,7 +267,7 @@ def test_p6_task_and_config_endpoints(git_repo, tmp_path, monkeypatch):
     assert 'data_dir' in r_storage.json() and 'config_path' in r_storage.json()
 
     recorded_cmds: list[list[str]] = []
-    from app.core import proc as proc_mod
+    from agent_mission_control.core import proc as proc_mod
     real_run_text = proc_mod.run_text
 
     def spy_run_text(cmd, *args, **kwargs):

@@ -13,12 +13,12 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-import app.cli as cli
-from app.api.security import LocalSecurityMiddleware, is_allowed_host, is_allowed_origin, parse_host_header
-from app.core import paths
-from app.core.db import Database
-from app.core.models import Task
-from app.core.worktree import WorktreeManager
+import agent_mission_control.cli as cli
+from agent_mission_control.api.security import LocalSecurityMiddleware, is_allowed_host, is_allowed_origin, parse_host_header
+from agent_mission_control.core import paths
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.models import Task
+from agent_mission_control.core.worktree import WorktreeManager
 
 
 # ── 1. Platform data directory paths ──────────────────────────────────────
@@ -191,7 +191,7 @@ def test_data_dir_lock_prevents_concurrent_backends(tmp_path, monkeypatch, capsy
     # semantics are tested across real processes.
     helper = (
         'import sys, time; from pathlib import Path; '
-        'from app.core.paths import DataDirLock; '
+        'from agent_mission_control.core.paths import DataDirLock; '
         'lk = DataDirLock(Path(sys.argv[1])); '
         'assert lk.acquire(); print("LOCKED", flush=True); '
         'sys.stdin.read(); lk.release()'
@@ -254,7 +254,7 @@ def test_worktree_custom_short_root_and_cleanup_retry(git_repo, tmp_path, monkey
 
     sleeps: list[float] = []
     monkeypatch.setattr(mgr, '_run_git', flaky_run_git)
-    monkeypatch.setattr('app.core.worktree._sleep', lambda sec: sleeps.append(sec))
+    monkeypatch.setattr('agent_mission_control.core.worktree._sleep', lambda sec: sleeps.append(sec))
 
     result = mgr.cleanup_worktree(task)
     assert result['removed'] is True
@@ -380,9 +380,9 @@ def test_local_security_middleware_blocks_dns_rebinding_and_cross_port_csrf(monk
 
 
 def test_bundled_ui_served_by_fastapi_and_blocks_traversal():
-    from app.api.app import app
+    from agent_mission_control.api.app import app
 
-    assert paths.has_bundled_ui(), 'backend/app/static/ui/index.html must be built and present'
+    assert paths.has_bundled_ui(), 'backend/agent_mission_control/static/ui/index.html must be built and present'
     client = TestClient(app)
 
     res_health = client.get('/api/health', headers={'host': '127.0.0.1:8000'})
@@ -404,6 +404,19 @@ def test_bundled_ui_served_by_fastapi_and_blocks_traversal():
 
     assert client.get('/api/does-not-exist', headers={'host': '127.0.0.1:8000'}).status_code == 404
     assert client.get('/api/health', headers={'host': 'evil.com'}).status_code == 403
+
+
+def test_missing_bundled_ui_returns_503_without_legacy_static_fallback(tmp_path, monkeypatch):
+    import agent_mission_control.api.app as api_app
+
+    assert not hasattr(api_app, 'STATIC_INDEX')
+    monkeypatch.setattr(api_app, 'BUNDLED_UI_DIR', tmp_path / 'missing-ui')
+    client = TestClient(api_app.app)
+
+    for route in ('/', '/tasks/123'):
+        res = client.get(route, headers={'host': '127.0.0.1:8000'})
+        assert res.status_code == 503
+        assert res.json()['detail'] == 'Bundled UI not built; run python3 scripts/build_frontend.py'
 
 
 # ── 7. Packaged CLI mode (no Node, no .venv, safe sys.path -P, trusted cwd) ─
@@ -430,7 +443,7 @@ def test_cli_packaged_mode_starts_safely_without_node_or_venv(tmp_path, monkeypa
     identity = {
         'pid': pid,
         'start_time': 'Tue Nov 24 14:00:00 2026',
-        'command': f'{sys.executable} -P -m uvicorn app.api.app:app --host 127.0.0.1 --port {port} --no-proxy-headers',
+        'command': f'{sys.executable} -P -m uvicorn agent_mission_control.api.app:app --host 127.0.0.1 --port {port} --no-proxy-headers',
         'session_id': pid,
         'pgid': pid,
         'source': 'ps',
@@ -466,7 +479,7 @@ def test_cli_packaged_mode_starts_safely_without_node_or_venv(tmp_path, monkeypa
     assert len(spawned) == 1
     cmd, cwd, proc_env = spawned[0]
     assert cmd == [
-        sys.executable, '-P', '-m', 'uvicorn', 'app.api.app:app',
+        sys.executable, '-P', '-m', 'uvicorn', 'agent_mission_control.api.app:app',
         '--host', '127.0.0.1', '--port', str(port), '--no-proxy-headers',
     ]
     assert cwd == str(data_dir.resolve())

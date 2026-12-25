@@ -86,10 +86,9 @@ export function NewReviewModal({
     const timer = setTimeout(() => {
       const params = new URLSearchParams()
       if (trimmed) params.set('repo_path', trimmed)
-      fetch(`/api/config/repo-status?${params.toString()}`)
-        .then(async (res) => {
-          if (!res.ok || cancelled) return
-          setRepoStatus((await res.json()) as RepoStatus)
+      api<RepoStatus>(`/api/config/repo-status?${params.toString()}`)
+        .then((data) => {
+          if (!cancelled) setRepoStatus(data)
         })
         .catch(() => {
           if (!cancelled) setRepoStatus(null)

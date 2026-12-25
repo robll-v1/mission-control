@@ -9,6 +9,7 @@ import {
   type EffectiveSettingsResponse,
   type SavedConfig,
 } from '../runSettings'
+import { api } from './api'
 import { ChevronLeftIcon, InfoIcon, WarningIcon } from './Icons'
 import type { StorageInfo } from './types'
 
@@ -84,16 +85,10 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
     setLoading(true)
     setLoadError(false)
     try {
-      const [detectRes, currentRes] = await Promise.all([
-        fetch('/api/config/detect'),
-        fetch('/api/config/current'),
+      const [detectData, currentData] = await Promise.all([
+        api<{ backends: BackendCapability[] }>('/api/config/detect'),
+        api<{ config: SavedConfig }>('/api/config/current'),
       ])
-      if (!detectRes.ok || !currentRes.ok) {
-        setLoadError(true)
-        return
-      }
-      const detectData = (await detectRes.json()) as { backends: BackendCapability[] }
-      const currentData = (await currentRes.json()) as { config: SavedConfig }
       const detected = detectData.backends ?? []
       setBackends(detected)
       setSaved(currentData.config)
@@ -118,10 +113,9 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
 
   useEffect(() => {
     let cancelled = false
-    fetch('/api/config/storage')
-      .then(async (res) => {
-        if (!res.ok || cancelled) return
-        setStorage((await res.json()) as StorageInfo)
+    api<StorageInfo>('/api/config/storage')
+      .then((data) => {
+        if (!cancelled) setStorage(data)
       })
       .catch(() => {})
     return () => {
@@ -134,10 +128,9 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
     let cancelled = false
     const params = new URLSearchParams()
     if (selectedRepo) params.set('repo_path', selectedRepo)
-    fetch(`/api/config/effective?${params.toString()}`)
-      .then(async (res) => {
-        if (!res.ok || cancelled) return
-        setEffective((await res.json()) as EffectiveSettingsResponse)
+    api<EffectiveSettingsResponse>(`/api/config/effective?${params.toString()}`)
+      .then((data) => {
+        if (!cancelled) setEffective(data)
       })
       .catch(() => {})
     return () => {
@@ -224,19 +217,12 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
         activeDraft.reasoning,
         opts.supported,
       )
-      const res = await fetch('/api/config/save', {
+      await api('/api/config/save', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       })
-      if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { detail?: string }
-        setBanner({ tone: 'error', text: err.detail || t.settings.saveFailed })
-        return
-      }
-      const curRes = await fetch('/api/config/current')
-      if (curRes.ok) {
-        const curData = (await curRes.json()) as { config: SavedConfig }
+      const curData = await api<{ config: SavedConfig }>('/api/config/current').catch(() => null)
+      if (curData) {
         setSaved(curData.config)
         onSaved?.(curData.config)
       }
@@ -246,8 +232,11 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
         tone: 'info',
         text: t.settings.saved(displayNameFor(defaultAgent), suffix),
       })
-    } catch {
-      setBanner({ tone: 'error', text: t.settings.saveFailed })
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        text: err instanceof Error && err.message ? err.message : t.settings.saveFailed,
+      })
     } finally {
       setSaving(false)
     }
@@ -259,9 +248,8 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
     const draft = draftByAgent[cap.name] ?? { model: '', reasoning: '' }
     const opts = resolveReasoningOptions(cap, draft.model)
     try {
-      const res = await fetch('/api/config/check-agent', {
+      const data = await api<CheckAgentResponse>('/api/config/check-agent', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           backend: cap.name,
           model: draft.model || null,
@@ -269,12 +257,7 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
         }),
       })
       if (checkSeqRef.current !== seq) return
-      if (res.ok) {
-        const data = (await res.json()) as CheckAgentResponse
-        setCheckResults((prev) => ({ ...prev, [cap.name]: data }))
-      } else {
-        setBanner({ tone: 'error', text: t.settings.checkError })
-      }
+      setCheckResults((prev) => ({ ...prev, [cap.name]: data }))
     } catch {
       if (checkSeqRef.current === seq) {
         setBanner({ tone: 'error', text: t.settings.checkError })

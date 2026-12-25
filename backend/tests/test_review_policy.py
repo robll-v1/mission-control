@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from app.core.review_policy import (
+from agent_mission_control.core.command_guard import (
     BLOCKED_COMMANDS,
     BLOCKED_MARKER,
     forbidden_command_reason,

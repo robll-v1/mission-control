@@ -1,8 +1,8 @@
 """Regression tests for the findings parser and its language handling."""
 from __future__ import annotations
 
-from app.core.models import ReviewVerdict, Run
-from app.services.review_result_service import ReviewResultService
+from agent_mission_control.core.models import ReviewVerdict, Run
+from agent_mission_control.services.review_result_service import ReviewResultService
 
 
 SAMPLE = """## Review Summary

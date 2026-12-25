@@ -2,16 +2,16 @@ from __future__ import annotations
 
 import subprocess
 
-from app.core.context_compiler import ContextCompiler
-from app.core.db import Database
-from app.core.execution import ExecutionService
-from app.core.mission_engine import MissionEngine
-from app.core.models import TaskStatus
-from app.core.worktree import WorktreeManager
-from app.services.artifact_store import ArtifactStore
-from app.services.local_review_service import capture_local_snapshot
-from app.services.local_review_service import build_local_review_source
-from app.services.review_history import ReviewHistoryStore, ReviewRecord, StoredFinding
+from agent_mission_control.core.context_compiler import ContextCompiler
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.execution import ExecutionService
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import TaskStatus
+from agent_mission_control.core.worktree import WorktreeManager
+from agent_mission_control.services.artifact_store import ArtifactStore
+from agent_mission_control.services.local_review_service import capture_local_snapshot
+from agent_mission_control.services.local_review_service import build_local_review_source
+from agent_mission_control.services.review_history import ReviewHistoryStore, ReviewRecord, StoredFinding
 
 
 def _git(repo, *args):

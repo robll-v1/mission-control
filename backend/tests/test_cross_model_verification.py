@@ -20,12 +20,12 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from app.adapters.base import RunnerAdapter
-from app.core.context_compiler import ContextCompiler
-from app.core.db import SCHEMA_VERSION, Database
-from app.core.execution import ExecutionService
-from app.core.mission_engine import MissionEngine
-from app.core.models import (
+from agent_mission_control.adapters.base import RunnerAdapter
+from agent_mission_control.core.context_compiler import ContextCompiler
+from agent_mission_control.core.db import SCHEMA_VERSION, Database
+from agent_mission_control.core.execution import ExecutionService
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import (
     AttestationStance,
     FindingAttestation,
     FindingStatus,
@@ -33,16 +33,16 @@ from app.core.models import (
     TaskStatus,
     TrackedFinding,
 )
-from app.core.verification_protocol import (
+from agent_mission_control.core.verification_protocol import (
     build_falsification_prompt,
     parse_falsification_output,
     summarize_attestations,
 )
-from app.core.worktree import WorktreeManager
-from app.services.artifact_store import ArtifactStore
-from app.services.local_review_service import build_local_review_source
-from app.services.mcp_service import McpReviewService
-from app.services.verification_service import VerificationService
+from agent_mission_control.core.worktree import WorktreeManager
+from agent_mission_control.services.artifact_store import ArtifactStore
+from agent_mission_control.services.local_review_service import build_local_review_source
+from agent_mission_control.services.mcp_service import McpReviewService
+from agent_mission_control.services.verification_service import VerificationService
 
 
 class _FakeAdapter(RunnerAdapter):
@@ -503,8 +503,8 @@ def test_mcp_verify_findings_end_to_end(git_repo, tmp_path, isolated_config):
 
 
 def test_rest_api_verify_endpoint_and_task_detail(git_repo, tmp_path, isolated_config, monkeypatch):
-    from app.api import app as api_app_mod
-    from app.api import routes_control, routes_tasks
+    from agent_mission_control.api import app as api_app_mod
+    from agent_mission_control.api import routes_control, routes_tasks
 
     db, mission, artifacts, worktrees, contexts, task, _ = _seed_local_task_with_findings(
         git_repo, tmp_path, primary_backend='codex'
@@ -561,9 +561,9 @@ def test_cli_review_verify_with_keeps_conservative_exit_code_1(
     git_repo, tmp_path, isolated_config, monkeypatch, capsys
 ):
     """Even when Cold Falsification disputes every finding, `--exit-code` MUST stay 1."""
-    from app import cli as cli_mod
-    from app.core.models import ReviewFinding, ReviewVerdict
-    from app.sdk import ReviewEngine, ReviewReport
+    from agent_mission_control import cli as cli_mod
+    from agent_mission_control.core.models import ReviewFinding, ReviewVerdict
+    from agent_mission_control.sdk import ReviewEngine, ReviewReport
 
     db, mission, artifacts, worktrees, contexts, task, _ = _seed_local_task_with_findings(
         git_repo, tmp_path, primary_backend='codex'
@@ -606,9 +606,9 @@ def test_cli_review_verify_with_keeps_conservative_exit_code_1(
                 duration_sec=0.5,
             )
 
-    monkeypatch.setattr('app.sdk.ReviewEngine', _StubEngine)
-    monkeypatch.setattr('app.adapters.get_adapter', lambda name, **_kw: adapters_map.get(name, fake_codex))
-    monkeypatch.setattr('app.core.backend_detector.BackendDetector.detect_all', lambda: [
+    monkeypatch.setattr('agent_mission_control.sdk.ReviewEngine', _StubEngine)
+    monkeypatch.setattr('agent_mission_control.adapters.get_adapter', lambda name, **_kw: adapters_map.get(name, fake_codex))
+    monkeypatch.setattr('agent_mission_control.core.backend_detector.BackendDetector.detect_all', lambda: [
         SimpleNamespace(name='codex'),
         SimpleNamespace(name='claude-code'),
     ])

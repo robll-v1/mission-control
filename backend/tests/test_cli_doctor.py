@@ -7,9 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from app import cli
-from app.api import routes_config
-from app.core.backend_detector import BackendDetector
+from agent_mission_control import cli
+from agent_mission_control.api import routes_config
+from agent_mission_control.core.backend_detector import BackendDetector
 
 
 def test_amc_doctor_json_outputs_valid_payload_and_exit_code(isolated_config, monkeypatch, capsys):

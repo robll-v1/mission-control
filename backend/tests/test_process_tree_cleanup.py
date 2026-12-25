@@ -23,12 +23,12 @@ from pathlib import Path
 
 import pytest
 
-from app.core.context_compiler import ContextCompiler
-from app.core.db import Database
-from app.core.execution import ExecutionService, RoundCancelledError
-from app.core.mission_engine import MissionEngine
-from app.core.models import TaskStatus
-from app.core.proc import (
+from agent_mission_control.core.context_compiler import ContextCompiler
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.execution import ExecutionService, RoundCancelledError
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import TaskStatus
+from agent_mission_control.core.proc import (
     _state_for_proc,
     mark_termination_requested,
     register_managed_process,
@@ -36,9 +36,9 @@ from app.core.proc import (
     terminate_process_tree,
     wait_for_process_exit,
 )
-from app.core.worktree import WorktreeManager
-from app.services.artifact_store import ArtifactStore
-from app.services.local_review_service import build_local_review_source
+from agent_mission_control.core.worktree import WorktreeManager
+from agent_mission_control.services.artifact_store import ArtifactStore
+from agent_mission_control.services.local_review_service import build_local_review_source
 
 
 def _is_pid_alive_non_zombie(pid: int) -> bool:
@@ -170,7 +170,7 @@ def test_terminate_process_tree_kills_sigterm_ignoring_grandchild(tmp_path, pare
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX process-group semantics')
 def test_terminate_process_tree_kills_grandchild_without_os_waitid(tmp_path, monkeypatch):
     """Simulate macOS Python 3.11/3.12 where os.waitid does not exist."""
-    import app.core.proc as proc_module
+    import agent_mission_control.core.proc as proc_module
 
     monkeypatch.setattr(proc_module, '_probe_leader_without_reap', lambda _pid: 'unsupported')
 
@@ -214,7 +214,7 @@ def test_terminate_process_tree_kills_grandchild_without_os_waitid(tmp_path, mon
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX process-group semantics')
 @pytest.mark.parametrize('ps_denied', [False, True])
 def test_terminate_process_tree_fast_path_for_cooperative_process(monkeypatch, ps_denied):
-    import app.core.proc as proc_module
+    import agent_mission_control.core.proc as proc_module
 
     if ps_denied:
         monkeypatch.setattr(proc_module, '_pgroup_has_live_members', lambda _pgid, **_kw: (None, False))
@@ -270,7 +270,7 @@ def test_terminate_and_wait_for_exit_share_ownership_without_reap_race(tmp_path,
             sigterm_sent.set()
         return res
 
-    monkeypatch.setattr('app.core.proc.os.killpg', tracking_killpg)
+    monkeypatch.setattr('agent_mission_control.core.proc.os.killpg', tracking_killpg)
 
     errors: list[Exception] = []
     wait_result: dict[str, int] = {}
@@ -325,7 +325,7 @@ def test_terminate_and_wait_for_exit_share_ownership_without_reap_race(tmp_path,
 
 
 def test_terminate_process_tree_windows_job_object_and_no_premature_terminate(monkeypatch):
-    import app.core.proc as proc_module
+    import agent_mission_control.core.proc as proc_module
 
     calls: list[list[str]] = []
     job_calls: list[tuple[str, int]] = []
@@ -385,7 +385,7 @@ def test_terminate_process_tree_windows_job_object_and_no_premature_terminate(mo
 
 
 def test_terminate_process_tree_windows_missing_taskkill_falls_back_to_kill(monkeypatch):
-    import app.core.proc as proc_module
+    import agent_mission_control.core.proc as proc_module
 
     calls: list[str] = []
 
@@ -618,7 +618,7 @@ def test_abort_kills_detached_pipe_grandchild_when_parent_exits_before_terminate
     adapter = _GrandchildAdapter(run_script=parent_script)
     db, worktrees, execution, task = _make_execution(tmp_path, git_repo, adapter)
 
-    import app.core.execution as execution_module
+    import agent_mission_control.core.execution as execution_module
 
     orig_append_event = execution.mission.append_event
     abort_event_written = threading.Event()
@@ -684,7 +684,7 @@ def test_abort_kills_detached_pipe_grandchild_when_parent_exits_before_terminate
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX process-group semantics')
 def test_external_reap_echild_never_sends_sigkill_to_pgid(monkeypatch):
     """If the leader was externally reaped (ECHILD), never send SIGKILL to its PGID."""
-    import app.core.proc as proc_module
+    import agent_mission_control.core.proc as proc_module
 
     class FakeProc:
         pid = 98765
@@ -708,7 +708,7 @@ def test_external_reap_echild_never_sends_sigkill_to_pgid(monkeypatch):
 @pytest.mark.skipif(sys.platform == 'win32', reason='POSIX process-group semantics')
 def test_stalled_ps_shares_cleanup_budget(tmp_path, monkeypatch):
     """A hung ps must share the cleanup budget instead of multiplying timeouts."""
-    import app.core.proc as proc_module
+    import agent_mission_control.core.proc as proc_module
 
     pid_file = tmp_path / 'stalled_ps_grandchild.pid'
     stop_file = tmp_path / 'stalled_ps_stop.flag'
@@ -759,7 +759,7 @@ def test_stalled_ps_shares_cleanup_budget(tmp_path, monkeypatch):
 
 def test_spawn_managed_process_windows_binds_job_before_resume(monkeypatch):
     """On Windows, spawn_managed_process must pass CREATE_SUSPENDED, bind the Job, then resume."""
-    import app.core.proc as proc_module
+    import agent_mission_control.core.proc as proc_module
 
     events: list[tuple[str, object]] = []
 
@@ -802,7 +802,7 @@ def test_spawn_managed_process_windows_binds_job_before_resume(monkeypatch):
 
 def test_spawn_managed_process_windows_fails_closed_when_job_bind_fails(monkeypatch):
     """If Job Object binding fails on Windows, never resume the suspended child."""
-    import app.core.proc as proc_module
+    import agent_mission_control.core.proc as proc_module
 
     events: list[str] = []
 
@@ -841,7 +841,7 @@ def test_spawn_managed_process_windows_fails_closed_when_job_bind_fails(monkeypa
 
 def test_wait_for_process_exit_waits_for_windows_job_teardown(monkeypatch):
     """wait_for_process_exit must not return or set done before TerminateJobObject finishes."""
-    import app.core.proc as proc_module
+    import agent_mission_control.core.proc as proc_module
 
     job_entered = threading.Event()
     release_job = threading.Event()

@@ -8,9 +8,9 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 
-from app.api import routes_config
-from app.api.routes_config import SaveConfigRequest
-from app.core.config import load_global_config
+from agent_mission_control.api import routes_config
+from agent_mission_control.api.routes_config import SaveConfigRequest
+from agent_mission_control.core.config import load_global_config
 
 
 def test_save_preserves_existing_global_config_and_omitted_variant(tmp_path, monkeypatch):

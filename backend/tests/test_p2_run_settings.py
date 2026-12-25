@@ -11,22 +11,22 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.adapters import get_adapter
-from app.adapters.claude_code_adapter import ClaudeCodeAdapter
-from app.adapters.codex_adapter import CodexAdapter
-from app.adapters.copilot_adapter import CopilotAdapter
-from app.adapters.opencode_adapter import OpenCodeAdapter
-from app.api import routes_config, routes_control, routes_tasks
-from app.core.backend_detector import BackendDetector
-from app.core.config import UNSET, SettingsResolver, load_global_config, resolve_backend_config, save_global_config
-from app.core.context_compiler import ContextCompiler
-from app.core.db import Database
-from app.core.execution import ExecutionService
-from app.core.mission_engine import MissionEngine
-from app.core.models import Task
-from app.core.worktree import WorktreeManager
-from app.services.artifact_store import ArtifactStore
-from app.services.local_review_service import build_local_review_source
+from agent_mission_control.adapters import get_adapter
+from agent_mission_control.adapters.claude_code_adapter import ClaudeCodeAdapter
+from agent_mission_control.adapters.codex_adapter import CodexAdapter
+from agent_mission_control.adapters.copilot_adapter import CopilotAdapter
+from agent_mission_control.adapters.opencode_adapter import OpenCodeAdapter
+from agent_mission_control.api import routes_config, routes_control, routes_tasks
+from agent_mission_control.core.backend_detector import BackendDetector
+from agent_mission_control.core.config import UNSET, SettingsResolver, load_global_config, resolve_backend_config, save_global_config
+from agent_mission_control.core.context_compiler import ContextCompiler
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.execution import ExecutionService
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import Task
+from agent_mission_control.core.worktree import WorktreeManager
+from agent_mission_control.services.artifact_store import ArtifactStore
+from agent_mission_control.services.local_review_service import build_local_review_source
 
 
 def _isolate_home(tmp_path: Path, monkeypatch) -> Path:
@@ -243,7 +243,7 @@ def test_claude_code_detector_parses_effort_levels_from_help(monkeypatch):
 
 
 def test_copilot_detector_declares_reasoning_unsupported(monkeypatch):
-    import app.core.backend_detector as detector_mod
+    import agent_mission_control.core.backend_detector as detector_mod
 
     monkeypatch.setattr(detector_mod.shutil, 'which', lambda name: '/usr/bin/gh' if name == 'gh' else None)
     monkeypatch.setattr(
@@ -365,7 +365,7 @@ def test_config_save_distinguishes_omitted_vs_explicit_null_reset(isolated_confi
 
 
 def test_config_effective_and_check_agent_endpoints(git_repo, tmp_path, isolated_config, monkeypatch):
-    from app.core.backend_detector import BackendInfo
+    from agent_mission_control.core.backend_detector import BackendInfo
 
     client = _config_client()
     save_global_config({
@@ -469,7 +469,7 @@ class _RecordingAdapter:
         return [sys.executable, '-c', f'print({text!r})']
 
     def parse_stdout_line(self, line):
-        from app.adapters.base import AdapterEvent
+        from agent_mission_control.adapters.base import AdapterEvent
         return [AdapterEvent(kind='agent.text', payload={'text': 'No issues found.'})]
 
     def parse_stderr_line(self, _line):
@@ -627,7 +627,7 @@ def test_env_vars_do_not_leak_when_switching_agents(tmp_path, isolated_config, m
 
 
 def test_sdk_constructor_params_do_not_override_per_round_switch_or_null_reset(git_repo, tmp_path, isolated_config):
-    from app.sdk import ReviewEngine
+    from agent_mission_control.sdk import ReviewEngine
 
     (git_repo / 'a.txt').write_text('sdk test\n', encoding='utf-8')
     seen: list[tuple[str, str | None, str | None, str]] = []
@@ -728,7 +728,7 @@ def test_codex_detector_honors_codex_home_and_current_ignores_non_string_values(
 
 
 def test_sdk_explicit_flags_beat_env_and_round_focus_strips_stale_focus(git_repo, tmp_path, isolated_config, monkeypatch):
-    from app.sdk import ReviewEngine
+    from agent_mission_control.sdk import ReviewEngine
 
     (git_repo / 'a.txt').write_text('round2 test\n', encoding='utf-8')
     monkeypatch.setenv('AMC_MODEL', 'env-model')
@@ -783,7 +783,7 @@ def test_sdk_explicit_flags_beat_env_and_round_focus_strips_stale_focus(git_repo
 
 
 def test_check_agent_rejects_unsupported_claude_effort_and_invalid_copilot_reasoning(tmp_path, isolated_config, monkeypatch):
-    from app.core.backend_detector import BackendInfo
+    from agent_mission_control.core.backend_detector import BackendInfo
 
     client = _config_client()
     monkeypatch.setattr(routes_config.shutil, 'which', lambda name: f'/usr/local/bin/{name}')

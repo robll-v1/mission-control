@@ -9,11 +9,11 @@ from pathlib import Path
 
 import yaml
 
-from app.core.db import Database
-from app.core.mission_engine import MissionEngine
-from app.core.models import EventLevel, TaskStatus
-from app.core.validation import ValidationService, _VALIDATION_SHELL
-from app.services.artifact_store import ArtifactStore
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import EventLevel, TaskStatus
+from agent_mission_control.core.validation import ValidationService, _VALIDATION_SHELL
+from agent_mission_control.services.artifact_store import ArtifactStore
 
 
 def _shell_python_cmd(script: Path) -> str:
@@ -104,7 +104,7 @@ def test_unexpected_exception_in_validation_recovers_stage_and_releases_task(
 
     svc.execution = FakeExecution()
     monkeypatch.setattr(
-        'app.core.validation.load_repo_config',
+        'agent_mission_control.core.validation.load_repo_config',
         lambda _path: (_ for _ in ()).throw(RuntimeError('corrupt yaml')),
     )
 
@@ -261,7 +261,7 @@ def test_validation_spawn_runtime_error_marks_check_failed_instead_of_running(
         encoding='utf-8',
     )
     monkeypatch.setattr(
-        'app.core.validation.spawn_managed_process',
+        'agent_mission_control.core.validation.spawn_managed_process',
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             RuntimeError('failed to bind Windows Job Object for process 1234')
         ),

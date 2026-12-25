@@ -2,7 +2,7 @@
 //
 // Checks the interface dictionaries and the language preference: English by
 // default, the same keys in every language, and a switch that survives a
-// reload. Storage is passed in, the same way App reads and writes it.
+// reload. Storage is passed in, the same way WorkbenchApp reads and writes it.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
@@ -134,7 +134,7 @@ test('the English dictionary contains no Chinese text', () => {
   }
 })
 
-test('key terms follow the glossary in redesign-draft.md section 5', () => {
+test('key terms follow the Mission Control glossary', () => {
   const en = messages.en
   const zh = messages['zh-CN']
   const terms: [string, string, string][] = [
@@ -184,7 +184,7 @@ test('local changes without a base branch say it is auto-detected', () => {
 
 test('switching language is stored and survives a reload', () => {
   const storage = memoryStorage()
-  // The same steps as App: read on load, store on each click of the switch.
+  // The same steps as WorkbenchApp: read on load, store on each click of the switch.
   let language: Language = readStoredLanguage(storage)
   assert.equal(language, 'en')
 

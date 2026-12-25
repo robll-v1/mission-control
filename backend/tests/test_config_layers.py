@@ -12,9 +12,9 @@ from pathlib import Path
 
 import pytest
 
-import app.cli as cli
-from app.core import config as config_module
-from app.core.config import load_repo_config, resolve_backend_config
+import agent_mission_control.cli as cli
+from agent_mission_control.core import config as config_module
+from agent_mission_control.core.config import load_repo_config, resolve_backend_config
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

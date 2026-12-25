@@ -10,16 +10,16 @@ from pathlib import Path
 import httpx
 import pytest
 
-from app.adapters import direct_api_adapter as direct_api_module
-from app.adapters.direct_api_adapter import DirectAPIAdapter, resolve_direct_api_config
-from app.core.config import load_repo_config
-from app.core.context_compiler import ContextCompiler
-from app.core.db import Database
-from app.core.execution import ExecutionService
-from app.core.mission_engine import MissionEngine
-from app.core.worktree import WorktreeManager
-from app.services.artifact_store import ArtifactStore
-from app.services.editor_service import PathAccessError, read_file_snippet
+from agent_mission_control.adapters import direct_api_adapter as direct_api_module
+from agent_mission_control.adapters.direct_api_adapter import DirectAPIAdapter, resolve_direct_api_config
+from agent_mission_control.core.config import load_repo_config
+from agent_mission_control.core.context_compiler import ContextCompiler
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.execution import ExecutionService
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.worktree import WorktreeManager
+from agent_mission_control.services.artifact_store import ArtifactStore
+from agent_mission_control.services.editor_service import PathAccessError, read_file_snippet
 
 
 def test_repo_direct_api_cannot_redirect_global_key(tmp_path, isolated_config, monkeypatch):
@@ -80,7 +80,7 @@ def test_cleanup_rejects_cross_process_sqlite_lease(git_repo, tmp_path, isolated
     db_a, db_b, cleanup_side, _active_side, task = _execution_pair(git_repo, tmp_path)
     db_path = str(tmp_path / 'shared.db')
     child_code = (
-        'import sys; from app.core.db import Database; '
+        'import sys; from agent_mission_control.core.db import Database; '
         'db=Database(sys.argv[1]); '
         'print(db.acquire_task_lease(sys.argv[2], "child-owner", "verification"), flush=True); '
         'sys.stdin.readline(); db.close()'
@@ -165,7 +165,7 @@ def test_direct_api_deadline_includes_time_before_a_stalled_read(monkeypatch):
 
 
 def test_repo_scalar_direct_api_cannot_erase_global_direct_api(tmp_path, isolated_config, monkeypatch):
-    from app.core.config import load_repo_config
+    from agent_mission_control.core.config import load_repo_config
 
     global_cfg = isolated_config / 'amc' / 'config.yaml'
     global_cfg.parent.mkdir(parents=True, exist_ok=True)

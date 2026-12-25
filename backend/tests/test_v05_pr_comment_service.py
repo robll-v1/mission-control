@@ -3,10 +3,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.sdk import ReviewReport
-from app.core.models import ReviewVerdict, ReviewFinding
-from app.core.finding_tracker import compute_fingerprint
-from app.services.pr_comment_service import (
+from agent_mission_control.sdk import ReviewReport
+from agent_mission_control.core.models import ReviewVerdict, ReviewFinding
+from agent_mission_control.core.finding_tracker import compute_fingerprint
+from agent_mission_control.services.pr_comment_service import (
     STICKY_MARKER, parse_github_pr_url, publish_pr_comment, render_review_comment,
 )
 
@@ -115,7 +115,7 @@ def test_render_verification_and_jury_attestations():
 
 
 def test_publish_missing_gh_and_api_error(monkeypatch):
-    monkeypatch.setattr('app.services.pr_comment_service.shutil.which', lambda _: None)
+    monkeypatch.setattr('agent_mission_control.services.pr_comment_service.shutil.which', lambda _: None)
     with pytest.raises(RuntimeError, match='install gh'):
         publish_pr_comment('https://github.com/a/b/pull/2', 'x')
     def error_runner(argv, **kwargs):
@@ -164,7 +164,7 @@ def _make_cli_args(repo, *, pr_url=None, **overrides):
 
 def test_cli_post_comment_validation_errors(git_repo, isolated_config, monkeypatch, capsys):
     import shutil
-    from app import cli
+    from agent_mission_control import cli
 
     monkeypatch.setattr(cli, '_backend_executables', lambda: {'opencode': 'opencode'})
     monkeypatch.setattr(shutil, 'which', lambda _cmd: '/bin/fake')
@@ -189,9 +189,9 @@ def test_cli_post_comment_validation_errors(git_repo, isolated_config, monkeypat
 
 def test_cli_post_comment_dry_run_standard_and_jury(tmp_path, isolated_config, monkeypatch, capsys):
     import shutil
-    import app.sdk as sdk
-    import app.services.blind_jury_service as jury_mod
-    from app import cli
+    import agent_mission_control.sdk as sdk
+    import agent_mission_control.services.blind_jury_service as jury_mod
+    from agent_mission_control import cli
 
     monkeypatch.setattr(cli, '_backend_executables', lambda: {'opencode': 'opencode', 'codex': 'codex'})
     monkeypatch.setattr(shutil, 'which', lambda _cmd: '/bin/fake')
@@ -281,7 +281,7 @@ def test_cli_post_comment_dry_run_standard_and_jury(tmp_path, isolated_config, m
 
 
 def test_publish_ignores_other_authors_sticky_comment_and_renders_unverified_findings():
-    from app.services.review_history import StoredFinding
+    from agent_mission_control.services.review_history import StoredFinding
 
     report = ReviewReport(
         task_id='t-inc',

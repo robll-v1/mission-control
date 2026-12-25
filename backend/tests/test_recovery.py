@@ -1,10 +1,10 @@
 """Crash recovery reconciles tasks, runs and check runs left mid-flight."""
 from __future__ import annotations
 
-from app.core.db import Database
-from app.core.mission_engine import MissionEngine
-from app.core.models import CheckRun, Run, TaskStatus
-from app.core.recovery import recover_stale_tasks
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import CheckRun, Run, TaskStatus
+from agent_mission_control.core.recovery import recover_stale_tasks
 
 
 def _setup(tmp_path):

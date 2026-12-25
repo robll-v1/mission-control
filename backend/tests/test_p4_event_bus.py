@@ -11,11 +11,11 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.api import routes_stream
-from app.core.db import SCHEMA_VERSION, Database
-from app.core.event_bus import EventBus
-from app.core.mission_engine import MissionEngine
-from app.core.models import Event, EventLevel, Task
+from agent_mission_control.api import routes_stream
+from agent_mission_control.core.db import SCHEMA_VERSION, Database
+from agent_mission_control.core.event_bus import EventBus
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import Event, EventLevel, Task
 
 
 def _parse_sse_frames(chunks: list[str]) -> list[tuple[int, dict]]:

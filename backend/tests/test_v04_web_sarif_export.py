@@ -1,10 +1,10 @@
 from fastapi.testclient import TestClient
 
-from app.api import app as app_module
-from app.core.db import Database
-from app.core.mission_engine import MissionEngine
-from app.core.models import FindingAttestation, FindingStatus, ReviewResult, ReviewVerdict, Task, TrackedFinding
-from app.services.sarif_exporter import SARIF_VERSION, task_to_sarif
+from agent_mission_control.api import app as app_module
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import FindingAttestation, FindingStatus, ReviewResult, ReviewVerdict, Task, TrackedFinding
+from agent_mission_control.services.sarif_exporter import SARIF_VERSION, task_to_sarif
 
 
 def test_task_to_sarif_preserves_findings_attestations_and_locations(tmp_path):

@@ -8,20 +8,20 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.api import routes_control
-from app.core.context_compiler import (
+from agent_mission_control.api import routes_control
+from agent_mission_control.core.context_compiler import (
     CompiledContext,
     ContextCompiler,
     normalize_review_language,
 )
-from app.core.db import Database
-from app.core.execution import ExecutionService
-from app.core.mission_engine import MissionEngine
-from app.core.models import Event, Run, Task
-from app.core.worktree import WorktreeManager
-from app.services.artifact_store import ArtifactStore
-from app.services.local_review_service import build_local_review_source
-from app.services.review_result_service import ReviewResultService
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.execution import ExecutionService
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import Event, Run, Task
+from agent_mission_control.core.worktree import WorktreeManager
+from agent_mission_control.services.artifact_store import ArtifactStore
+from agent_mission_control.services.local_review_service import build_local_review_source
+from agent_mission_control.services.review_result_service import ReviewResultService
 
 
 def _dummy_compiled() -> CompiledContext:

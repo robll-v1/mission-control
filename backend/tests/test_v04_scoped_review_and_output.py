@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.path_filter import filter_review_paths, filter_unified_diff
-from app.services.local_review_service import build_local_review_source
+from agent_mission_control.core.path_filter import filter_review_paths, filter_unified_diff
+from agent_mission_control.services.local_review_service import build_local_review_source
 
 
 def test_path_filter_globs_and_precedence():
@@ -70,7 +70,7 @@ def test_build_local_review_source_filters_diff_but_keeps_snapshot(git_repo):
 
 
 def test_output_helper_writes_utf8_atomically(tmp_path, monkeypatch, capsys):
-    from app import cli
+    from agent_mission_control import cli
 
     target = tmp_path / 'reports' / 'sub' / 'review.json'
     monkeypatch.setattr(cli, '_REVIEW_OUTPUT_PATH', target)
@@ -80,7 +80,7 @@ def test_output_helper_writes_utf8_atomically(tmp_path, monkeypatch, capsys):
 
 
 def test_output_helper_reports_write_errors_with_exit_two(tmp_path, monkeypatch, capsys):
-    from app import cli
+    from agent_mission_control import cli
     import pytest
 
     target = tmp_path / 'not-a-directory' / 'report.json'
@@ -102,7 +102,7 @@ def test_directory_prefix_without_trailing_slash():
 
 
 def test_sdk_merges_repo_excludes_and_explicit_scope(tmp_path, git_repo, isolated_config):
-    from app.sdk import ReviewEngine
+    from agent_mission_control.sdk import ReviewEngine
 
     (git_repo / '.amc.yaml').write_text(
         "review:\n  exclude_paths:\n    - '*.lock'\n", encoding='utf-8',
@@ -145,9 +145,9 @@ def test_sdk_merges_repo_excludes_and_explicit_scope(tmp_path, git_repo, isolate
 
 
 def test_sdk_filters_pr_description_comments_and_json_artifact(tmp_path, git_repo, isolated_config, monkeypatch):
-    import app.sdk as sdk
-    from app.core.github_ingest import GitHubPullRequestPayload
-    from app.sdk import ReviewEngine
+    import agent_mission_control.sdk as sdk
+    from agent_mission_control.core.github_ingest import GitHubPullRequestPayload
+    from agent_mission_control.sdk import ReviewEngine
 
     payload = GitHubPullRequestPayload(
         owner='owner', repo='repo', pr_number=4, pr_url='https://github.com/owner/repo/pull/4',
@@ -180,7 +180,7 @@ def test_sdk_filters_pr_description_comments_and_json_artifact(tmp_path, git_rep
     assert [item['path'] for item in artifact['review_comments']] == ['keep.py']
     assert engine._last_excluded_files == ['bundle.min.js']
 
-    import app.core.execution as execution
+    import agent_mission_control.core.execution as execution
     refreshed_payload = GitHubPullRequestPayload(
         **{**payload.__dict__, 'files': payload.files + [
             {'filename': 'another.min.js', 'status': 'modified', 'additions': 1, 'deletions': 0,
@@ -209,7 +209,7 @@ def _cli_args(repo, *, output, output_format, pr_url='https://github.com/owner/r
 
 def _prepare_cli(monkeypatch, *, jury=False):
     import shutil
-    from app import cli
+    from agent_mission_control import cli
 
     monkeypatch.setattr(cli, '_backend_executables', lambda: (
         {'opencode': 'opencode', 'codex': 'codex'} if jury else {'opencode': 'opencode'}
@@ -222,10 +222,10 @@ def _prepare_cli(monkeypatch, *, jury=False):
 
 @pytest.mark.parametrize('output_format', ['json', 'sarif', 'markdown'])
 def test_cli_standard_review_writes_only_to_output(tmp_path, isolated_config, monkeypatch, capsys, output_format):
-    import app.sdk as sdk
-    from app import cli
-    from app.core.models import ReviewVerdict
-    from app.sdk import ReviewReport
+    import agent_mission_control.sdk as sdk
+    from agent_mission_control import cli
+    from agent_mission_control.core.models import ReviewVerdict
+    from agent_mission_control.sdk import ReviewReport
 
     _prepare_cli(monkeypatch)
     seen = {}
@@ -270,10 +270,10 @@ def test_cli_standard_review_writes_only_to_output(tmp_path, isolated_config, mo
 
 def test_cli_repeatable_include_path_and_exclude_aliases(tmp_path, isolated_config, monkeypatch, capsys):
     import sys
-    import app.sdk as sdk
-    from app import cli
-    from app.core.models import ReviewVerdict
-    from app.sdk import ReviewReport
+    import agent_mission_control.sdk as sdk
+    from agent_mission_control import cli
+    from agent_mission_control.core.models import ReviewVerdict
+    from agent_mission_control.sdk import ReviewReport
 
     _prepare_cli(monkeypatch)
     seen = {}
@@ -307,7 +307,7 @@ def test_cli_repeatable_include_path_and_exclude_aliases(tmp_path, isolated_conf
 
 @pytest.mark.parametrize('output_format', ['json', 'sarif', 'markdown'])
 def test_cli_no_changes_writes_requested_format(tmp_path, git_repo, isolated_config, monkeypatch, capsys, output_format):
-    from app import cli
+    from agent_mission_control import cli
 
     _prepare_cli(monkeypatch)
     target = tmp_path / f'no-changes.{output_format}'
@@ -328,10 +328,10 @@ def test_cli_no_changes_writes_requested_format(tmp_path, git_repo, isolated_con
 
 
 def test_cli_jury_markdown_output_includes_excluded_count(tmp_path, isolated_config, monkeypatch, capsys):
-    import app.adapters as adapters
-    import app.sdk as sdk
-    import app.services.blind_jury_service as jury_module
-    from app import cli
+    import agent_mission_control.adapters as adapters
+    import agent_mission_control.sdk as sdk
+    import agent_mission_control.services.blind_jury_service as jury_module
+    from agent_mission_control import cli
 
     _prepare_cli(monkeypatch, jury=True)
     monkeypatch.setattr(adapters, 'get_adapter', lambda *_args, **_kwargs: object())
@@ -368,11 +368,11 @@ def test_cli_jury_markdown_output_includes_excluded_count(tmp_path, isolated_con
 
 
 def test_cli_verify_with_writes_json_report(tmp_path, isolated_config, monkeypatch, capsys):
-    import app.sdk as sdk
-    import app.services.verification_service as verification_module
-    from app import cli
-    from app.core.models import ReviewVerdict
-    from app.sdk import ReviewReport
+    import agent_mission_control.sdk as sdk
+    import agent_mission_control.services.verification_service as verification_module
+    from agent_mission_control import cli
+    from agent_mission_control.core.models import ReviewVerdict
+    from agent_mission_control.sdk import ReviewReport
 
     _prepare_cli(monkeypatch)
 
@@ -410,10 +410,10 @@ def test_cli_verify_with_writes_json_report(tmp_path, isolated_config, monkeypat
 
 
 def test_cli_review_output_write_error_exits_two(tmp_path, isolated_config, monkeypatch, capsys):
-    import app.sdk as sdk
-    from app import cli
-    from app.core.models import ReviewVerdict
-    from app.sdk import ReviewReport
+    import agent_mission_control.sdk as sdk
+    from agent_mission_control import cli
+    from agent_mission_control.core.models import ReviewVerdict
+    from agent_mission_control.sdk import ReviewReport
 
     _prepare_cli(monkeypatch)
 
@@ -448,8 +448,8 @@ def test_scoped_review_does_not_advance_incremental_baseline_or_clear_excluded_f
     tmp_path, git_repo, isolated_config, monkeypatch,
 ):
     import time
-    from app.core.models import ReviewFinding, ReviewResult, ReviewVerdict, TrackedFinding
-    from app.sdk import ReviewEngine
+    from agent_mission_control.core.models import ReviewFinding, ReviewResult, ReviewVerdict, TrackedFinding
+    from agent_mission_control.sdk import ReviewEngine
 
     (git_repo / 'a.py').write_text('a = 1\n', encoding='utf-8')
     (git_repo / 'b.py').write_text('b = eval("1")\n', encoding='utf-8')

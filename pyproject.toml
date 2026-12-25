@@ -65,12 +65,12 @@ include-package-data = true
 
 [tool.setuptools.packages.find]
 where = ['backend']
-include = ['app', 'app.*']
+include = ['agent_mission_control', 'agent_mission_control.*']
 exclude = ['tests', 'tests.*']
 
 [tool.setuptools.package-data]
-app = ['static/*', 'static/ui/*', 'static/ui/assets/*']
+agent_mission_control = ['static/ui/*', 'static/ui/assets/*']
 
 [project.scripts]
-amc = 'app.cli:main'
-agent-mission-control = 'app.cli:main'
+amc = 'agent_mission_control.cli:main'
+agent-mission-control = 'agent_mission_control.cli:main'

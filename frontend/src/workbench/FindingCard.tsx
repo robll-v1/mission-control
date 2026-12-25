@@ -10,6 +10,7 @@ import {
   type TrackedFinding,
 } from '../findings'
 import { labelFor, type Messages } from '../i18n'
+import { api } from './api'
 import type { SnippetResponse } from './types'
 
 type Props = {
@@ -59,12 +60,9 @@ export function FindingCard({
       line: String(finding.line),
       context: '1',
     })
-    fetch(`/api/tasks/${taskId}/snippet?${params.toString()}`)
-      .then(async (res) => {
-        if (!res.ok || cancelled) return
-        const parsed = (await res.json()) as SnippetResponse
-        if (cancelled) return
-        setSnippetState({ key: snippetKey, data: parsed })
+    api<SnippetResponse>(`/api/tasks/${taskId}/snippet?${params.toString()}`)
+      .then((parsed) => {
+        if (!cancelled) setSnippetState({ key: snippetKey, data: parsed })
       })
       .catch(() => {
         if (!cancelled) setSnippetState(null)

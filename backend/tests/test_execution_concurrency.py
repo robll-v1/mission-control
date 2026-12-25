@@ -7,13 +7,13 @@ import time
 
 import pytest
 
-from app.core.context_compiler import ContextCompiler
-from app.core.db import Database
-from app.core.execution import ExecutionService
-from app.core.mission_engine import MissionEngine
-from app.core.worktree import WorktreeManager
-from app.services.artifact_store import ArtifactStore
-from app.services.local_review_service import build_local_review_source
+from agent_mission_control.core.context_compiler import ContextCompiler
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.execution import ExecutionService
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.worktree import WorktreeManager
+from agent_mission_control.services.artifact_store import ArtifactStore
+from agent_mission_control.services.local_review_service import build_local_review_source
 
 
 class FakeAdapter:
@@ -159,7 +159,7 @@ def test_probe_and_agent_start_with_stdin_closed(git_repo, tmp_path, isolated_co
     """Every agent CLI reads a non-TTY stdin; an inherited open pipe would block the round."""
     import subprocess
 
-    import app.core.execution as execution_module
+    import agent_mission_control.core.execution as execution_module
 
     class ProbingAdapter(FakeAdapter):
         def probe_command(self):

@@ -8,15 +8,15 @@ from pathlib import Path
 
 import pytest
 
-from app.core.context_compiler import ContextCompiler
-from app.core.db import Database
-from app.core.execution import ExecutionService
-from app.core.mission_engine import MissionEngine
-from app.core.models import ReviewResult, ReviewVerdict
-from app.core.worktree import WorktreeManager
-from app.sdk import ReviewEngine
-from app.services.artifact_store import ArtifactStore
-from app.services.local_review_service import build_local_review_source, detect_dirty_submodules
+from agent_mission_control.core.context_compiler import ContextCompiler
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.execution import ExecutionService
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import ReviewResult, ReviewVerdict
+from agent_mission_control.core.worktree import WorktreeManager
+from agent_mission_control.sdk import ReviewEngine
+from agent_mission_control.services.artifact_store import ArtifactStore
+from agent_mission_control.services.local_review_service import build_local_review_source, detect_dirty_submodules
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -79,7 +79,7 @@ def test_detect_dirty_submodules_clean_vs_uncommitted_and_untracked(tmp_path):
 
 def test_detect_dirty_submodules_fails_closed_when_submodule_status_errors(tmp_path, monkeypatch):
     """Codex review catch: a failing `git status` inside a submodule marks it uncovered, not clean."""
-    from app.services import local_review_service as lrs
+    from agent_mission_control.services import local_review_service as lrs
 
     parent, _sub_dir = _make_repo_with_submodule(tmp_path)
     real_run_git = lrs.run_git
@@ -96,7 +96,7 @@ def test_detect_dirty_submodules_fails_closed_when_submodule_status_errors(tmp_p
 def test_uncovered_submodules_surface_in_context_sdk_refresh_and_cli_json(
     tmp_path, isolated_config, monkeypatch, capsys
 ):
-    from app import cli
+    from agent_mission_control import cli
 
     parent, sub_dir = _make_repo_with_submodule(tmp_path)
     # Parent has a real change AND submodule has uncommitted edits

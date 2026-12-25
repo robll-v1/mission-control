@@ -100,7 +100,7 @@ fi
 mkdir -p "$RUN_DIR"
 
 info "Starting backend on port $BACKEND_PORT..."
-uvicorn app.api.app:app --app-dir "$ROOT_DIR/backend" \
+uvicorn agent_mission_control.api.app:app --app-dir "$ROOT_DIR/backend" \
   --host 127.0.0.1 --port "$BACKEND_PORT" --reload \
   > "$RUN_DIR/backend.log" 2>&1 &
 BACKEND_PID=$!

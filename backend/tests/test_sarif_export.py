@@ -8,17 +8,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from app import cli
-from app.core.finding_tracker import compute_fingerprint
-from app.core.models import (
+from agent_mission_control import cli
+from agent_mission_control.core.finding_tracker import compute_fingerprint
+from agent_mission_control.core.models import (
     AttestationStance,
     FindingAttestation,
     ReviewFinding,
     ReviewVerdict,
     TrackedFinding,
 )
-from app.sdk import ReviewReport
-from app.services.sarif_exporter import (
+from agent_mission_control.sdk import ReviewReport
+from agent_mission_control.services.sarif_exporter import (
     SARIF_SCHEMA_URI,
     SARIF_VERSION,
     error_to_sarif,
@@ -319,7 +319,7 @@ def test_cli_review_format_sarif_standard_no_changes_and_error(
         def review(self, *_args, **_kwargs):
             return fake_report
 
-    monkeypatch.setattr('app.sdk.ReviewEngine', FakeEngine)
+    monkeypatch.setattr('agent_mission_control.sdk.ReviewEngine', FakeEngine)
     monkeypatch.setattr(
         sys,
         'argv',
@@ -454,8 +454,8 @@ def test_cli_review_jury_format_sarif(
                 ],
             }
 
-    monkeypatch.setattr('app.sdk.ReviewEngine', FakeEngine)
-    monkeypatch.setattr('app.services.blind_jury_service.BlindJuryService', FakeJuryService)
+    monkeypatch.setattr('agent_mission_control.sdk.ReviewEngine', FakeEngine)
+    monkeypatch.setattr('agent_mission_control.services.blind_jury_service.BlindJuryService', FakeJuryService)
     monkeypatch.setattr(
         sys,
         'argv',
