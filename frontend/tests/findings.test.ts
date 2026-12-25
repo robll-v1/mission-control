@@ -7,13 +7,19 @@ import {
   buildFixPrompt,
   computeAttestationCounts,
   computeFindingCounts,
+  computeSeverityCounts,
+  defaultFindingExpanded,
   filterFindings,
+  filterFindingsWithQuery,
   findingLocationText,
+  formatAmcignoreRule,
   independentReporters,
   isClosedFinding,
   isConsensusFinding,
   latestAttestation,
   latestFalsification,
+  matchesFindingQuery,
+  normalizeSearchQuery,
   type TrackedFinding,
 } from '../src/findings.ts'
 
@@ -231,4 +237,109 @@ test('independentReporters, isConsensusFinding, and latestFalsification distingu
   assert.deepEqual(independentReporters(uniqueWithFalsification), ['codex'])
   assert.equal(isConsensusFinding(uniqueWithFalsification), false)
   assert.equal(latestFalsification(uniqueWithFalsification)?.id, 'fal1')
+})
+
+test('defaultFindingExpanded opens active findings and collapses likely_fixed or closed findings', () => {
+  assert.equal(defaultFindingExpanded('new'), true)
+  assert.equal(defaultFindingExpanded('persistent'), true)
+  assert.equal(defaultFindingExpanded('unverified'), true)
+  assert.equal(defaultFindingExpanded('likely_fixed'), false)
+  assert.equal(defaultFindingExpanded('resolved'), false)
+  assert.equal(defaultFindingExpanded('dismissed'), false)
+})
+
+test('matchesFindingQuery and filterFindingsWithQuery search across path, title, category, detail, and severity', () => {
+  assert.equal(normalizeSearchQuery('  SQL   Injection \t '), 'sql injection')
+  assert.equal(matchesFindingQuery(SAMPLE[0], ''), true)
+  assert.equal(matchesFindingQuery(SAMPLE[0], '   '), true)
+
+  // Matches across individual fields
+  assert.equal(matchesFindingQuery(SAMPLE[0], 'notes.py:48'), true)
+  assert.equal(matchesFindingQuery(SAMPLE[0], 'sql-injection'), true)
+  assert.equal(matchesFindingQuery(SAMPLE[0], 'PARAMETER'), true)
+  assert.equal(matchesFindingQuery(SAMPLE[1], 'fp2'), true)
+
+  // Multi-token AND query across separate fields
+  assert.equal(matchesFindingQuery(SAMPLE[0], 'notes.py bind'), true)
+  assert.equal(matchesFindingQuery(SAMPLE[0], 'notes.py context'), false)
+
+  assert.deepEqual(computeSeverityCounts(SAMPLE), {
+    critical: 1,
+    high: 1,
+    medium: 0,
+    low: 1,
+  })
+
+  assert.deepEqual(
+    filterFindingsWithQuery(SAMPLE, { status: 'open', query: 'connection' }).map((f) => f.id),
+    ['f2'],
+  )
+  assert.deepEqual(
+    filterFindingsWithQuery(SAMPLE, { status: 'open', severity: 'CRITICAL', query: 'notes.py' }).map((f) => f.id),
+    ['f1'],
+  )
+  assert.deepEqual(
+    filterFindingsWithQuery(SAMPLE, { status: 'all', severity: 'low', query: 'style' }).map((f) => f.id),
+    ['f3'],
+  )
+  assert.deepEqual(
+    filterFindingsWithQuery(SAMPLE, { status: 'open', severity: 'low', query: 'style' }).map((f) => f.id),
+    [],
+  )
+})
+
+test('formatAmcignoreRule produces valid single-line rules with escaping, truncation, and newline safety', () => {
+  assert.equal(
+    formatAmcignoreRule(SAMPLE[0]),
+    'fp:fp1  # notes.py: SQL injection in search()',
+  )
+
+  // Missing path or title degrades gracefully
+  assert.equal(
+    formatAmcignoreRule({ fingerprint: 'abc123', path: null, title: 'Missing auth guard' }),
+    'fp:abc123  # Missing auth guard',
+  )
+  assert.equal(
+    formatAmcignoreRule({ fingerprint: 'abc123', path: 'src/auth.ts', title: '' }),
+    'fp:abc123  # src/auth.ts',
+  )
+  assert.equal(
+    formatAmcignoreRule({ fingerprint: 'abc123', path: null, title: '' }),
+    'fp:abc123',
+  )
+
+  // Empty or non-usable fingerprint returns null
+  assert.equal(formatAmcignoreRule({ fingerprint: '', path: 'a.py', title: 'x' }), null)
+  assert.equal(formatAmcignoreRule({ fingerprint: '  \n\t#  ', path: 'a.py', title: 'x' }), null)
+
+  // Newline / NEL (\u0085) / Python str.splitlines() / control-char / hash injection safety
+  const adversarial = formatAmcignoreRule({
+    fingerprint: 'fp-99#bad\n*\u0085injected',
+    path: 'src/api.py\r\nignored/**\u0085src/** # comment',
+    title: 'Line 1\nLine 2\u0085Line 3\u2028Line 4\u2029\x0b\x0c\x1c\x1d\x1e\t# hash\x00null',
+  })
+  assert.ok(adversarial !== null)
+  assert.doesNotMatch(adversarial, /[\r\n\u0080-\u009f\u2028\u2029\x00-\x1f\x7f]/)
+  // Exactly one '#' delimiter separating rule from comment
+  assert.equal(adversarial.split('#').length, 2)
+  assert.ok(adversarial.startsWith('fp:fp-99bad*injected  # '))
+
+  // Truncation respects maxSummaryLength without splitting surrogate pairs
+  const longSummary = 'Avoid unbounded buffer allocation when reading streaming chunks from untrusted peer sockets'
+  const truncated = formatAmcignoreRule(
+    { fingerprint: 'fp-long', path: 'net.go', title: longSummary },
+    32,
+  )
+  assert.ok(truncated !== null)
+  const commentSummary = truncated.split('net.go: ')[1]
+  assert.ok(commentSummary.endsWith('...'))
+  assert.ok(Array.from(commentSummary).length <= 32)
+
+  // Surrogate pair safety (CJK extension B / non-BMP characters)
+  const nonBmp = '𠀀'.repeat(10)
+  const truncNonBmp = formatAmcignoreRule(
+    { fingerprint: 'fp-u', path: 'u.ts', title: nonBmp },
+    6,
+  )
+  assert.equal(truncNonBmp, 'fp:fp-u  # u.ts: 𠀀𠀀𠀀...')
 })

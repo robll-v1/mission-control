@@ -51,6 +51,19 @@ class EditorUnavailableError(RuntimeError):
     """Raised when no allowlisted native editor executable is available."""
 
 
+def _check_path_syntax(raw_file: str) -> None:
+    if not raw_file or '\x00' in raw_file or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_file):
+        raise PathAccessError('file path is invalid')
+    if raw_file.startswith(('\\\\', '//')):
+        raise PathAccessError('UNC paths are not allowed')
+    win_path = PureWindowsPath(raw_file)
+    if win_path.drive:
+        if sys.platform != 'win32':
+            raise PathAccessError('Windows drive paths are not allowed on this platform')
+        if not win_path.root:
+            raise PathAccessError('drive-relative paths are not allowed')
+
+
 def resolve_repo_file(repo_path: str, file_path: str) -> tuple[Path, str]:
     """Resolve ``file_path`` strictly inside ``repo_path`` and verify it is a regular file.
 
@@ -58,12 +71,14 @@ def resolve_repo_file(repo_path: str, file_path: str) -> tuple[Path, str]:
     """
     raw_repo = (repo_path or '').strip()
     raw_file = (file_path or '').strip()
-    if not raw_repo:
-        raise PathAccessError('repository path is empty')
-    if not raw_file or '\x00' in raw_file:
-        raise PathAccessError('file path is invalid')
+    if not raw_repo or '\x00' in raw_repo:
+        raise PathAccessError('repository path is invalid')
+    _check_path_syntax(raw_file)
 
-    repo_root = Path(raw_repo).expanduser().resolve()
+    try:
+        repo_root = Path(raw_repo).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise PathAccessError('repository path is invalid') from exc
     if not repo_root.is_dir():
         raise PathAccessError('repository directory does not exist')
 
@@ -73,12 +88,16 @@ def resolve_repo_file(repo_path: str, file_path: str) -> tuple[Path, str]:
     # always fail with PathAccessError (400) without probing outside paths.
     try:
         candidate.resolve(strict=False).relative_to(repo_root)
-    except ValueError as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         raise PathAccessError('file path escapes repository root') from exc
 
     try:
         resolved = candidate.resolve(strict=True)
+    except RuntimeError as exc:
+        raise PathAccessError('file path cannot be resolved safely') from exc
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PathAccessError('symlink loop detected') from exc
         raise FileNotFoundError(f'file not found: {raw_file}') from exc
 
     try:
@@ -250,11 +269,16 @@ def open_in_editor(
 
 def _read_bounded_regular_file(path: Path, max_bytes: int) -> bytes:
     """Open ``path`` without following a final symlink, verify regular file via fstat, and read <= max_bytes+1."""
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, 'O_NOFOLLOW', 0)
+        | getattr(os, 'O_NONBLOCK', 0)
+        | getattr(os, 'O_BINARY', 0)
+    )
     try:
         fd = os.open(str(path), flags)
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EACCES, errno.EPERM):
+        if exc.errno in (errno.ELOOP, errno.EACCES, errno.EPERM, getattr(errno, 'ENXIO', -1)):
             raise PathAccessError('target path cannot be opened safely') from exc
         raise FileNotFoundError(f'file not accessible: {path.name}') from exc
 
@@ -320,7 +344,12 @@ def _read_repo_file_without_symlinks(
         return _read_bounded_regular_file(current, max_bytes)
 
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_BINARY', 0)
+    file_flags = (
+        os.O_RDONLY
+        | os.O_NOFOLLOW
+        | getattr(os, 'O_NONBLOCK', 0)
+        | getattr(os, 'O_BINARY', 0)
+    )
     opened: list[int] = []
     fd = -1
     try:
@@ -339,7 +368,7 @@ def _read_repo_file_without_symlinks(
             fd = -1
             data = handle.read(max_bytes + 1)
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM):
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM, getattr(errno, 'ENXIO', -1)):
             raise PathAccessError('target path cannot be opened safely') from exc
         raise FileNotFoundError('file not accessible') from exc
     finally:
@@ -363,14 +392,18 @@ def read_file_snippet(
     context: int = 2,
 ) -> dict[str, object]:
     """Read a small bounded line window around ``line`` from a file inside ``repo_path``."""
-    if isinstance(line, bool) or not isinstance(line, int) or line < 1:
+    if isinstance(line, bool) or not isinstance(line, int) or line < 1 or line > 10_000_000:
         raise ValueError('line must be a positive integer')
-    safe_ctx = max(0, min(int(context), 10))
-    resolved, rel_path = resolve_repo_file(repo_path, file_path)
-    raw_repo_root = Path(os.path.abspath(os.path.expanduser(repo_path)))
+    if isinstance(context, bool) or not isinstance(context, int):
+        raise ValueError('context must be an integer')
+    safe_ctx = max(0, min(context, 10))
+    clean_repo = (repo_path or '').strip()
+    clean_file = (file_path or '').strip()
+    resolved, rel_path = resolve_repo_file(clean_repo, clean_file)
+    raw_repo_root = Path(os.path.abspath(os.path.expanduser(clean_repo)))
     repo_root = raw_repo_root.resolve()
     raw = _read_repo_file_without_symlinks(
-        repo_root, file_path, _MAX_SNIPPET_FILE_BYTES, raw_repo_root=raw_repo_root,
+        repo_root, clean_file, _MAX_SNIPPET_FILE_BYTES, raw_repo_root=raw_repo_root,
     )
     if b'\x00' in raw[:8192]:
         raise ValueError('binary file cannot be previewed')

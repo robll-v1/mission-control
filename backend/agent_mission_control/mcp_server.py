@@ -1,23 +1,29 @@
 """Thin FastMCP stdio transport adapter for Mission Control.
 
 All orchestration, SQLite persistence, cross-agent selection, and process
-cleanup live in :mod:`agent_mission_control.services.mcp_service`. This module only exposes
-the 5 orthogonal MCP tools and guards the stdio JSON-RPC stdout channel.
+cleanup live in :mod:`agent_mission_control.services.mcp_service`. This module
+only exposes the 7 orthogonal MCP tools, wraps unexpected exceptions in clean
+structured JSON error envelopes, and guards the stdio JSON-RPC stdout channel.
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sys
 from io import TextIOWrapper
-from typing import Annotated
+from typing import Annotated, Any, Callable
 
 import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.stdio import stdio_server
 
+from agent_mission_control.services._mcp_helpers import error_payload
+from agent_mission_control.services._sdk_helpers import sanitize_exception_message
 from agent_mission_control.services.mcp_service import McpReviewService
+
+logger = logging.getLogger(__name__)
 
 mcp = FastMCP(
     name='mission-control',
@@ -26,10 +32,10 @@ mcp = FastMCP(
 WORKFLOW:
 1. Optional: call check_agents() to inspect locally installed agent CLIs and reasoning levels (zero LLM calls).
 2. Call start_review(repo_path=..., exclude_agent=<your-own-agent>) to snapshot uncommitted local changes (or a GitHub PR) and launch a review on a second local CLI.
-3. Call wait_review(task_id=...) — it long-polls up to 25s and returns either progress (done=false) or structured findings (done=true). Repeat wait_review while done=false.
-4. Optional: call verify_findings(task_id=...) to run 1-pass Cold Falsification on open findings with a different local CLI, attaching confirmed / disputed / uncertain evidence to each finding.
+3. Call wait_review(task_id=...) — it long-polls up to 25s (clamped to 0..45s) and returns progress (done=false) or structured findings + policy gate summary when configured (done=true). Repeat wait_review while done=false.
+4. Optional: call verify_findings(task_id=...) to run 1-pass Cold Falsification on open findings with a different local CLI, or run_blind_jury(repo_path=...) for same-snapshot dual-review across 2 distinct CLIs.
 5. After fixing confirmed issues, call start_review(task_id=..., repo_path=...) to run Round 2 on the updated working tree and track findings as new / persistent / unverified / likely_fixed.
-6. Use update_finding(task_id, finding_id, action='resolve'|'dismiss'|'reopen') for human dispositions, or abort_review(task_id) to cancel an active round or verification.
+6. Use update_finding(task_id, finding_id, action='resolve'|'dismiss'|'reopen') for human dispositions, or abort_review(task_id) to cancel an active round, verification, or blind jury.
 
 RULES:
 - Pass exclude_agent (e.g. 'claude-code' or 'codex') so Mission Control picks a different installed CLI when available.
@@ -55,8 +61,26 @@ def set_service(service: McpReviewService | None) -> None:
     _service = service
 
 
-def _dumps(payload: dict) -> str:
+def _dumps(payload: dict[str, Any]) -> str:
     return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+async def _invoke_tool(method_name: str, *args: Any, **kwargs: Any) -> str:
+    """Run a service method in a worker thread, returning structured JSON even on unexpected errors."""
+    try:
+        fn: Callable[..., dict[str, Any]] = getattr(get_service(), method_name)
+        result = await asyncio.to_thread(fn, *args, **kwargs)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.exception('Unexpected MCP tool failure in %s', method_name)
+        return _dumps(
+            error_payload(
+                'internal_error',
+                sanitize_exception_message(exc, fallback='Unexpected server error'),
+            )
+        )
+    return _dumps(result)
 
 
 # ── Tools ─────────────────────────────────────────────────────────────
@@ -70,8 +94,7 @@ async def check_agents(
     ] = None,
 ) -> str:
     """Check locally installed coding agent CLIs, models, and reasoning capabilities (zero LLM calls)."""
-    result = await asyncio.to_thread(get_service().check_agents, backend)
-    return _dumps(result)
+    return await _invoke_tool('check_agents', backend)
 
 
 @mcp.tool()
@@ -108,8 +131,8 @@ async def start_review(
     language: Annotated[str, "Review output language: 'en' (default) or 'zh-CN'."] = 'en',
 ) -> str:
     """Start a new local/PR code review or launch the next round on an existing task_id."""
-    result = await asyncio.to_thread(
-        get_service().start_review,
+    return await _invoke_tool(
+        'start_review',
         repo_path=repo_path,
         task_id=task_id,
         pr_url=pr_url,
@@ -123,7 +146,6 @@ async def start_review(
         note=note,
         language=language,
     )
-    return _dumps(result)
 
 
 @mcp.tool()
@@ -139,13 +161,12 @@ async def wait_review(
     ] = None,
 ) -> str:
     """Wait for a review round to complete (bounded long-poll) and return progress or structured findings."""
-    result = await asyncio.to_thread(
-        get_service().wait_review,
+    return await _invoke_tool(
+        'wait_review',
         task_id=task_id,
         wait_sec=wait_sec,
         min_severity=min_severity,
     )
-    return _dumps(result)
 
 
 @mcp.tool()
@@ -155,13 +176,12 @@ async def update_finding(
     action: Annotated[str, "Disposition action: 'resolve', 'dismiss', or 'reopen'."],
 ) -> str:
     """Record a human disposition (resolve, dismiss, or reopen) on a tracked finding in shared SQLite."""
-    result = await asyncio.to_thread(
-        get_service().update_finding,
+    return await _invoke_tool(
+        'update_finding',
         task_id=task_id,
         finding_id=finding_id,
         action=action,
     )
-    return _dumps(result)
 
 
 @mcp.tool()
@@ -184,8 +204,8 @@ async def verify_findings(
     ] = 25,
 ) -> str:
     """Run 1-pass adversarial Cold Falsification on findings using a second local CLI on the same snapshot."""
-    result = await asyncio.to_thread(
-        get_service().verify_findings,
+    return await _invoke_tool(
+        'verify_findings',
         task_id=task_id,
         backend=backend,
         model=model,
@@ -194,7 +214,6 @@ async def verify_findings(
         language=language,
         wait_sec=wait_sec,
     )
-    return _dumps(result)
 
 
 @mcp.tool()
@@ -226,8 +245,8 @@ async def run_blind_jury(
     ] = 25,
 ) -> str:
     """Run same-snapshot blind dual-review across 2 distinct local CLIs with optional disagreement falsification."""
-    result = await asyncio.to_thread(
-        get_service().run_blind_jury,
+    return await _invoke_tool(
+        'run_blind_jury',
         task_id=task_id,
         repo_path=repo_path,
         pr_url=pr_url,
@@ -239,7 +258,6 @@ async def run_blind_jury(
         language=language,
         wait_sec=wait_sec,
     )
-    return _dumps(result)
 
 
 @mcp.tool()
@@ -247,8 +265,7 @@ async def abort_review(
     task_id: Annotated[str, 'Task ID of the active review round to cancel.'],
 ) -> str:
     """Cancel an active preflight or review round and terminate its subprocess tree."""
-    result = await asyncio.to_thread(get_service().abort_review, task_id=task_id)
-    return _dumps(result)
+    return await _invoke_tool('abort_review', task_id=task_id)
 
 
 # ── Stdio transport with strict stdout isolation ──────────────────────
@@ -277,7 +294,10 @@ async def _run_stdio_isolated() -> None:
             )
     finally:
         if _service is not None:
-            _service.shutdown()
+            try:
+                _service.shutdown()
+            except Exception:
+                logger.exception('Error during MCP service shutdown')
         try:
             text_stdout.flush()
         except Exception:

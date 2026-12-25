@@ -102,8 +102,11 @@ class DataDirLock:
         if self._fd is not None:
             return True
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_BINARY', 0)
-        fd = os.open(str(self.lock_path), flags, 0o600)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+        try:
+            fd = os.open(str(self.lock_path), flags, 0o600)
+        except OSError:
+            return False
         try:
             if sys.platform == 'win32':
                 import msvcrt
@@ -153,7 +156,13 @@ class DataDirLock:
     def holder_pid(self) -> int | None:
         fd: int | None = None
         try:
-            fd = os.open(str(self.lock_path), os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+            fd = os.open(
+                str(self.lock_path),
+                os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0),
+            )
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
             os.lseek(fd, 1, os.SEEK_SET)
             raw = os.read(fd, 64)
             text = raw.decode('ascii', errors='ignore').strip()
@@ -221,11 +230,17 @@ def _is_nonempty_regular_sqlite_file(path: Path, *, trusted_root: Path | None = 
             parent_lst = path.parent.lstat()
             if stat.S_ISLNK(parent_lst.st_mode):
                 return False
-        lst = path.lstat()
-        if not stat.S_ISREG(lst.st_mode) or lst.st_size < len(_SQLITE_MAGIC):
-            return False
-        with path.open('rb') as handle:
-            return handle.read(len(_SQLITE_MAGIC)) == _SQLITE_MAGIC
+        fd = os.open(
+            str(path),
+            os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0),
+        )
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size < len(_SQLITE_MAGIC):
+                return False
+            return os.read(fd, len(_SQLITE_MAGIC)) == _SQLITE_MAGIC
+        finally:
+            os.close(fd)
     except OSError:
         return False
 

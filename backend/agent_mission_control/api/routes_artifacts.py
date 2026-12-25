@@ -1,5 +1,7 @@
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from agent_mission_control.core.db import Database
 from agent_mission_control.core.validation import ValidationService
@@ -39,6 +41,16 @@ router = APIRouter(prefix='/api/tasks', tags=['artifacts'])
 class ValidateRequest(BaseModel):
     mode: str | None = None
 
+    @field_validator('mode')
+    @classmethod
+    def _validate_mode(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if len(cleaned) > 64 or '\x00' in cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError('invalid validation mode')
+        return cleaned or None
+
 
 @router.post('/{task_id}/validate')
 def validate_task(task_id: str, request: ValidateRequest, validation: ValidationService = Depends(get_validation)):
@@ -65,18 +77,26 @@ def export_diff(task_id: str, db: Database = Depends(get_db), diffs: DiffService
     task = db.get_task(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail='task not found')
-    if not task.worktree_path:
+    if not task.worktree_path or not Path(task.worktree_path).is_dir() or Path(task.worktree_path).is_symlink():
         raise HTTPException(status_code=409, detail='task has no worktree')
-    diff_path = diffs.export_diff(task_id=task.id, worktree_path=task.worktree_path)
-    files_path = diffs.export_changed_files(task_id=task.id, worktree_path=task.worktree_path)
+    try:
+        diff_path = diffs.export_diff(task_id=task.id, worktree_path=task.worktree_path)
+        files_path = diffs.export_changed_files(task_id=task.id, worktree_path=task.worktree_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {'diff_path': diff_path, 'changed_files_path': files_path}
 
 
 @router.get('/{task_id}/artifacts')
-def list_artifacts(task_id: str, artifacts: ArtifactStore = Depends(get_artifacts)):
-    task_dir = artifacts.task_dir(task_id)
-    files = []
-    for path in sorted(task_dir.rglob('*')):
-        if path.is_file():
-            files.append({'path': str(path), 'relative_path': str(path.relative_to(task_dir))})
-    return files
+def list_artifacts(
+    task_id: str,
+    db: Database = Depends(get_db),
+    artifacts: ArtifactStore = Depends(get_artifacts),
+):
+    task = db.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail='task not found')
+    try:
+        return artifacts.list_files(task_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

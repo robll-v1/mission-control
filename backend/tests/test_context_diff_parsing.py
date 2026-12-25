@@ -132,3 +132,35 @@ def test_real_git_quoted_path_patch_is_kept(git_repo):
     patches = _parse([diff], [name])
     assert [p['path'] for p in patches] == [name]
     assert '+after' in patches[0]['patch']
+
+
+def test_patch_budget_water_filling_preserves_small_source_files():
+    """Small source files stay untruncated while huge source files share remaining budget."""
+    big_body = '\n'.join(f'+val_{i} = {i}  # padding line' for i in range(60))
+    big_diff = (
+        'diff --git a/src/large.py b/src/large.py\n'
+        '--- a/src/large.py\n'
+        '+++ b/src/large.py\n'
+        '@@ -1,1 +1,61 @@\n'
+        f'{big_body}\n'
+        '@@ -300,1 +360,2 @@\n'
+        '+late_hunk()\n'
+    )
+    small_diff = (
+        'diff --git a/src/small.py b/src/small.py\n'
+        '--- a/src/small.py\n'
+        '+++ b/src/small.py\n'
+        '@@ -1,1 +1,2 @@\n'
+        ' ok = True\n'
+        '+critical_fix()\n'
+    )
+    parsed = _parse([big_diff, small_diff], ['src/large.py', 'src/small.py'])
+    budgeted, stats = ContextCompiler._apply_patch_budget(
+        parsed, max_total_patch_chars=900, max_noise_patch_chars=200,
+    )
+    by_path = {p['path']: p for p in budgeted}
+    assert by_path['src/small.py']['truncated'] is False
+    assert '+critical_fix()' in by_path['src/small.py']['patch']
+    assert by_path['src/large.py']['truncated'] is True
+    assert 'omitted hunks at lines: +360' in by_path['src/large.py']['patch']
+    assert stats['saved_patch_chars'] > 500

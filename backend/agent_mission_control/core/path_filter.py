@@ -8,15 +8,41 @@ from typing import Sequence
 
 def normalize_path(path: str) -> str:
     """Normalize a repository path to a POSIX relative spelling."""
-    value = str(path).replace('\\', '/')
-    while value.startswith('./'):
-        value = value[2:]
-    value = re.sub(r'/+', '/', value)
-    return value.lstrip('/')
+    raw = str(path)
+    if '\x00' in raw:
+        return ''
+    value = raw.replace('\\', '/')
+    trailing_slash = value.endswith('/')
+    value = re.sub(r'/+', '/', value).lstrip('/')
+    parts: list[str] = []
+    for part in value.split('/'):
+        if not part or part == '.':
+            continue
+        if part == '..':
+            if parts and parts[-1] != '..':
+                parts.pop()
+            else:
+                parts.append('..')
+        else:
+            parts.append(part)
+    if not parts:
+        return ''
+    normalized = '/'.join(parts)
+    if trailing_slash and normalized != '..' and not normalized.endswith('/..'):
+        normalized += '/'
+    return normalized
+
+
+def _collapse_glob_wildcards(pattern: str) -> str:
+    """Collapse redundant globstar/wildcard runs to prevent catastrophic regex backtracking."""
+    pattern = re.sub(r'\*{3,}', '**', pattern)
+    pattern = re.sub(r'(?:^|(?<=/))(?:\*\*/)+', '**/', pattern)
+    pattern = re.sub(r'(?:^|(?<=/))\*\*/\*\*(?=$|/)', '**', pattern)
+    return pattern
 
 
 def _glob_regex(pattern: str) -> re.Pattern[str]:
-    pattern = normalize_path(pattern)
+    pattern = _collapse_glob_wildcards(normalize_path(pattern))
     directory = pattern.endswith('/')
     pattern = pattern.rstrip('/')
     out = ['^']
@@ -68,6 +94,8 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
 
 def _matches(path: str, pattern: str) -> bool:
     normalized = normalize_path(pattern)
+    if not normalized:
+        return False
     if '/' not in normalized and any(ch in normalized for ch in '*?['):
         return bool(_glob_regex(normalized).match(path.rsplit('/', 1)[-1]))
     # A plain directory spelling denotes the directory and all descendants.
@@ -101,21 +129,34 @@ def filter_review_paths(
     return kept, excluded
 
 
-def _git_path(token: str) -> str:
-    if token.startswith('"') and token.endswith('"'):
+def _unquote_git_token(token: str) -> str:
+    if token.startswith('"') and token.endswith('"') and len(token) >= 2:
         try:
             decoded = ast.literal_eval(token)
-            # Git C-quotes UTF-8 byte escapes (for example \303\251). Python's
-            # string literal decoder maps those bytes directly to Latin-1 codepoints.
-            token = decoded.encode('latin-1').decode('utf-8') if any(ord(c) > 127 for c in decoded) else decoded
+            if isinstance(decoded, str):
+                # Git C-quotes UTF-8 byte escapes (for example \303\251). Python's
+                # string literal decoder maps those bytes directly to Latin-1 codepoints.
+                if any(ord(c) > 127 for c in decoded):
+                    try:
+                        return decoded.encode('latin-1').decode('utf-8', errors='replace')
+                    except UnicodeEncodeError:
+                        return decoded
+                return decoded
         except (SyntaxError, ValueError):
-            token = token[1:-1]
-    return normalize_path(token)
+            return token[1:-1]
+    return token
+
+
+def _git_path(token: str, *, strip_prefix: str = '') -> str:
+    unquoted = _unquote_git_token(token)
+    if strip_prefix and unquoted.startswith(strip_prefix):
+        unquoted = unquoted[len(strip_prefix):]
+    return normalize_path(unquoted)
 
 
 def filter_unified_diff(diff_text: str, allowed_paths: set[str]) -> str:
     """Keep diff sections with either side of the file pair in allowed_paths."""
-    allowed = {normalize_path(path) for path in allowed_paths}
+    allowed = {p for p in (normalize_path(path) for path in allowed_paths) if p}
     lines = diff_text.splitlines(keepends=True)
     sections: list[list[str]] = []
     preamble: list[str] = []
@@ -129,9 +170,8 @@ def filter_unified_diff(diff_text: str, allowed_paths: set[str]) -> str:
     result: list[str] = []
     for section in sections:
         header = section[0].rstrip('\r\n')[len('diff --git '):]
-        # Git quotes paths containing whitespace, so shlex correctly handles
-        # normal headers; quoted paths are C escapes and ast.literal_eval above
-        # handles those after splitting.
+        # Git quotes paths containing whitespace/special bytes, so shlex handles
+        # normal headers; quoted paths are C escapes decoded by _unquote_git_token.
         import shlex
         try:
             sides = shlex.split(header, posix=False)
@@ -139,13 +179,40 @@ def filter_unified_diff(diff_text: str, allowed_paths: set[str]) -> str:
             sides = []
         pairs: list[tuple[str, str]] = []
         if len(sides) == 2:
-            pairs.append((_git_path(sides[0]).removeprefix('a/'), _git_path(sides[1]).removeprefix('b/')))
+            pairs.append((
+                _git_path(sides[0], strip_prefix='a/'),
+                _git_path(sides[1], strip_prefix='b/'),
+            ))
         else:
             # Git may leave spaces unquoted in this summary header. Try every
             # plausible a/... b/... boundary; a match against allowed paths
             # selects the unambiguous spelling (including names containing " b/").
-            for boundary in [m.start() for m in re.finditer(r' b/', header)]:
-                pairs.append((normalize_path(header[2:boundary]), normalize_path(header[boundary + 1:])[2:]))
+            if header.startswith('a/'):
+                for boundary in [m.start() for m in re.finditer(r' b/', header)]:
+                    pairs.append((
+                        normalize_path(header[2:boundary]),
+                        normalize_path(header[boundary + 3:]),
+                    ))
+            # Also inspect explicit rename/file header lines for quoted/apostrophe names,
+            # stopping strictly before hunk bodies so patch content cannot spoof headers.
+            meta_paths: list[str] = []
+            for meta in section[1:12]:
+                stripped = meta.rstrip('\r\n')
+                if stripped.startswith('@@ ') or stripped.startswith('Binary files '):
+                    break
+                if stripped.startswith('rename from '):
+                    meta_paths.append(_git_path(stripped[len('rename from '):]))
+                elif stripped.startswith('rename to '):
+                    meta_paths.append(_git_path(stripped[len('rename to '):]))
+                elif stripped.startswith('--- ') and stripped != '--- /dev/null':
+                    meta_paths.append(_git_path(stripped[4:], strip_prefix='a/'))
+                elif stripped.startswith('+++ '):
+                    if stripped != '+++ /dev/null':
+                        meta_paths.append(_git_path(stripped[4:], strip_prefix='b/'))
+                    break
+            for path in meta_paths:
+                if path:
+                    pairs.append((path, path))
         if any(old in allowed or new in allowed for old, new in pairs):
             result.extend(section)
     return ''.join(result)

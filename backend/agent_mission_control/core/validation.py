@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import codecs
+import hashlib
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -39,6 +41,17 @@ def _resolve_validation_shell() -> str | None:
 
 
 _VALIDATION_SHELL = _resolve_validation_shell()
+_MAX_CHECK_OUTPUT_BYTES = 2 * 1024 * 1024  # 2 MiB per stream guard against runaway output
+_SAFE_CHECK_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+
+
+def _safe_check_filename(name: Any) -> str:
+    raw = str(name)
+    if _SAFE_CHECK_NAME_RE.match(raw) and raw not in ('.', '..') and '..' not in raw:
+        return raw
+    slug = re.sub(r'[^A-Za-z0-9._-]+', '_', raw).strip('._-')[:32] or 'check'
+    digest = hashlib.sha256(raw.encode('utf-8', errors='replace')).hexdigest()[:12]
+    return f'{slug}_{digest}'
 
 
 class ValidationService:
@@ -127,17 +140,33 @@ class ValidationService:
                 return
             decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
             read_fn = getattr(stream, 'read1', stream.read)
+            total_bytes = 0
+            truncated = False
             try:
                 while True:
                     raw = read_fn(4096)
                     if not raw:
-                        tail = decoder.decode(b'', final=True)
-                        if tail:
-                            sink.append(tail)
+                        if not truncated:
+                            tail = decoder.decode(b'', final=True)
+                            if tail:
+                                sink.append(tail)
                         break
-                    text = decoder.decode(raw, final=False)
-                    if text:
-                        sink.append(text)
+                    if truncated:
+                        continue
+                    remaining = _MAX_CHECK_OUTPUT_BYTES - total_bytes
+                    if len(raw) > remaining:
+                        chunk = raw[:remaining]
+                        total_bytes = _MAX_CHECK_OUTPUT_BYTES
+                        truncated = True
+                        text = decoder.decode(chunk, final=True)
+                        if text:
+                            sink.append(text)
+                        sink.append('\n[output truncated]\n')
+                    else:
+                        total_bytes += len(raw)
+                        text = decoder.decode(raw, final=False)
+                        if text:
+                            sink.append(text)
             except Exception:
                 pass
 
@@ -199,11 +228,12 @@ class ValidationService:
 
         matched_checks = 0
         for name, config in checks.items():
+            safe_name = _safe_check_filename(name)
             if not isinstance(config, dict):
                 matched_checks += 1
                 err = f'invalid check config for "{name}": expected mapping'
                 check = CheckRun(task_id=task.id, name=str(name), command='', status='failed', exit_code=-1)
-                check.stderr_path = self.artifacts.write_text(task.id, f'checks/{name}.stderr.log', err)
+                check.stderr_path = self.artifacts.write_text(task.id, f'checks/{safe_name}.stderr.log', err)
                 self.db.save_check_run(check)
                 self.mission.append_event(
                     task_id=task.id,
@@ -240,8 +270,8 @@ class ValidationService:
 
             if timeout_error is not None:
                 check = CheckRun(task_id=task.id, name=str(name), command=command, status='failed', exit_code=-1)
-                check.stdout_path = self.artifacts.write_text(task.id, f'checks/{name}.stdout.log', '')
-                check.stderr_path = self.artifacts.write_text(task.id, f'checks/{name}.stderr.log', timeout_error)
+                check.stdout_path = self.artifacts.write_text(task.id, f'checks/{safe_name}.stdout.log', '')
+                check.stderr_path = self.artifacts.write_text(task.id, f'checks/{safe_name}.stderr.log', timeout_error)
                 self.db.save_check_run(check)
                 self.mission.append_event(
                     task_id=task.id,
@@ -284,8 +314,8 @@ class ValidationService:
             check.status = 'passed' if exit_code == 0 else 'failed'
             check.exit_code = exit_code
             check.duration_sec = time.time() - start
-            check.stdout_path = self.artifacts.write_text(task.id, f'checks/{name}.stdout.log', stdout_text)
-            check.stderr_path = self.artifacts.write_text(task.id, f'checks/{name}.stderr.log', stderr_text)
+            check.stdout_path = self.artifacts.write_text(task.id, f'checks/{safe_name}.stdout.log', stdout_text)
+            check.stderr_path = self.artifacts.write_text(task.id, f'checks/{safe_name}.stderr.log', stderr_text)
             self.db.save_check_run(check)
             payload = {
                 'check': name,

@@ -373,6 +373,11 @@ def test_event_bus_coalesces_callbacks_to_one_per_subscriber_when_loop_paused():
     # Strictly at most 1 pending wake callback per subscriber (2 total, not 840!)
     assert len(loop.callbacks) == 2
     assert s1.overflowed is True and s2.overflowed is True
+    assert s1.overflow_count == 419 and s2.overflow_count == 419
+    stats = bus.stats()
+    assert stats['published_events'] == 420
+    assert stats['overflow_events'] == 838
+    assert stats['active_subscribers'] == 2
     bus.close_all()
 
 

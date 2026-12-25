@@ -224,3 +224,99 @@ export function buildFixPrompt(finding: TrackedFinding): string {
   const body = finding.detail && finding.detail !== finding.title ? `\n\n${finding.detail}` : ''
   return `Please fix the following code review finding and add/update tests to verify the fix:\n\n${header}${body}`
 }
+
+export const FINDING_SEVERITIES = ['critical', 'high', 'medium', 'low'] as const
+export type FindingSeverity = (typeof FINDING_SEVERITIES)[number]
+export type SeverityCounts = Record<FindingSeverity, number>
+
+export function defaultFindingExpanded(status: FindingStatus): boolean {
+  return !isClosedFinding(status) && status !== 'likely_fixed'
+}
+
+export function normalizeSearchQuery(query: string): string {
+  return query.trim().toLowerCase().replace(/\s+/g, ' ')
+}
+
+export function matchesFindingQuery(finding: TrackedFinding, query: string): boolean {
+  const normalized = normalizeSearchQuery(query)
+  if (!normalized) return true
+  const tokens = normalized.split(' ')
+  const fields = [
+    finding.path ?? '',
+    findingLocationText(finding) ?? '',
+    finding.title ?? '',
+    finding.category ?? '',
+    finding.detail ?? '',
+    finding.fingerprint ?? '',
+  ].map((part) => part.toLowerCase())
+
+  return tokens.every((token) => fields.some((field) => field.includes(token)))
+}
+
+export function computeSeverityCounts(findings: TrackedFinding[]): SeverityCounts {
+  const counts: SeverityCounts = { critical: 0, high: 0, medium: 0, low: 0 }
+  for (const item of findings) {
+    const key = (item.severity || '').toLowerCase()
+    if (key === 'critical' || key === 'high' || key === 'medium' || key === 'low') {
+      counts[key] += 1
+    }
+  }
+  return counts
+}
+
+export function filterFindingsWithQuery(
+  findings: TrackedFinding[],
+  options: { status: FindingFilter; severity?: string; query?: string },
+): TrackedFinding[] {
+  const byStatus = filterFindings(findings, options.status)
+  const sev = (options.severity ?? '').trim().toLowerCase()
+  const bySeverity = sev ? byStatus.filter((f) => f.severity.toLowerCase() === sev) : byStatus
+  const query = options.query ?? ''
+  if (!normalizeSearchQuery(query)) return bySeverity
+  return bySeverity.filter((f) => matchesFindingQuery(f, query))
+}
+
+const SINGLE_LINE_CONTROL_RE = /[\r\n\u0080-\u009f\u2028\u2029\x00-\x1f\x7f]+/g
+
+function sanitizeCommentSegment(raw: string | null | undefined): string {
+  if (!raw) return ''
+  return raw.replace(SINGLE_LINE_CONTROL_RE, ' ').replace(/\s+/g, ' ').trim()
+}
+
+function truncateCodePoints(text: string, maxChars: number): string {
+  if (maxChars <= 0) return ''
+  const chars = Array.from(text)
+  if (chars.length <= maxChars) return text
+  if (maxChars <= 3) return chars.slice(0, maxChars).join('')
+  return `${chars.slice(0, maxChars - 3).join('').trimEnd()}...`
+}
+
+/**
+ * Formats a ready-to-paste single-line `.amcignore` suppression rule:
+ *   `fp:<fingerprint>  # <path>: <short summary>`
+ *
+ * Strips control chars, newlines, and `#` from the fingerprint token so the
+ * generated snippet can never break `.amcignore` parsing or inject extra rules.
+ * Returns null if the finding has no usable fingerprint.
+ */
+export function formatAmcignoreRule(
+  finding: Pick<TrackedFinding, 'fingerprint' | 'path' | 'title'>,
+  maxSummaryLength = 72,
+): string | null {
+  const fp = (finding.fingerprint ?? '')
+    .replace(SINGLE_LINE_CONTROL_RE, '')
+    .replace(/[#\s]+/g, '')
+    .trim()
+  if (!fp) return null
+
+  const cleanPath = sanitizeCommentSegment(finding.path).replace(/#/g, '')
+  const cleanSummary = truncateCodePoints(
+    sanitizeCommentSegment(finding.title).replace(/#/g, ''),
+    maxSummaryLength,
+  )
+
+  if (cleanPath && cleanSummary) return `fp:${fp}  # ${cleanPath}: ${cleanSummary}`
+  if (cleanPath) return `fp:${fp}  # ${cleanPath}`
+  if (cleanSummary) return `fp:${fp}  # ${cleanSummary}`
+  return `fp:${fp}`
+}

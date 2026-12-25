@@ -102,9 +102,46 @@ _THREAD_SUSPEND_RESUME = 0x0002
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 
+_WIN32_KERNEL32_LOCK = threading.Lock()
+_WIN32_KERNEL32: Any | None = None
+
+
 def _win32_kernel32() -> Any:
-    """Return kernel32 with ``use_last_error=True`` so ``ctypes.get_last_error()`` is accurate."""
-    return ctypes.WinDLL('kernel32', use_last_error=True)  # type: ignore[attr-defined]
+    """Return a cached private kernel32 WinDLL with explicit 64-bit-safe signatures."""
+    global _WIN32_KERNEL32
+    if _WIN32_KERNEL32 is not None:
+        return _WIN32_KERNEL32
+    with _WIN32_KERNEL32_LOCK:
+        if _WIN32_KERNEL32 is not None:
+            return _WIN32_KERNEL32
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)  # type: ignore[attr-defined]
+        k32.CreateJobObjectW.restype = ctypes.c_void_p
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        k32.SetInformationJobObject.restype = ctypes.c_int
+        k32.SetInformationJobObject.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        k32.AssignProcessToJobObject.restype = ctypes.c_int
+        k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k32.TerminateJobObject.restype = ctypes.c_int
+        k32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        k32.Thread32First.restype = ctypes.c_int
+        k32.Thread32First.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k32.Thread32Next.restype = ctypes.c_int
+        k32.Thread32Next.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k32.OpenThread.restype = ctypes.c_void_p
+        k32.OpenThread.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.ResumeThread.restype = ctypes.c_uint32
+        k32.ResumeThread.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        _WIN32_KERNEL32 = k32
+        return k32
 
 
 def _create_and_assign_windows_job(proc: subprocess.Popen[Any]) -> tuple[int | None, str | None]:
@@ -119,20 +156,6 @@ def _create_and_assign_windows_job(proc: subprocess.Popen[Any]) -> tuple[int | N
         return None, 'subprocess has no Windows process handle'
     try:
         kernel32 = _win32_kernel32()
-        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
-        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
-        kernel32.SetInformationJobObject.restype = ctypes.c_int
-        kernel32.SetInformationJobObject.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-        ]
-        kernel32.AssignProcessToJobObject.restype = ctypes.c_int
-        kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        kernel32.CloseHandle.restype = ctypes.c_int
-        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-
         job = kernel32.CreateJobObjectW(None, None)
         if not job:
             return None, f'CreateJobObjectW failed (winerror={ctypes.get_last_error()})'
@@ -198,14 +221,6 @@ def _resume_windows_process(proc: subprocess.Popen[Any]) -> bool:
         return True
     try:
         kernel32 = _win32_kernel32()
-        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
-        kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
-        kernel32.OpenThread.restype = ctypes.c_void_p
-        kernel32.OpenThread.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-        kernel32.ResumeThread.restype = ctypes.c_uint32
-        kernel32.ResumeThread.argtypes = [ctypes.c_void_p]
-        kernel32.CloseHandle.restype = ctypes.c_int
-        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
 
         class _THREADENTRY32(ctypes.Structure):
             _fields_ = [
@@ -248,8 +263,6 @@ def _resume_windows_process(proc: subprocess.Popen[Any]) -> bool:
 def _terminate_windows_job(job_handle: int) -> bool:
     try:
         kernel32 = _win32_kernel32()
-        kernel32.TerminateJobObject.restype = ctypes.c_int
-        kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
         return bool(kernel32.TerminateJobObject(ctypes.c_void_p(job_handle), 1))
     except Exception:
         return False
@@ -260,11 +273,31 @@ def _close_windows_job(job_handle: int | None) -> None:
         return
     try:
         kernel32 = _win32_kernel32()
-        kernel32.CloseHandle.restype = ctypes.c_int
-        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         kernel32.CloseHandle(ctypes.c_void_p(job_handle))
     except Exception:
         pass
+
+
+def _close_pipes_if_idle(
+    proc: subprocess.Popen[Any],
+    threads: Sequence[tuple[threading.Thread | None, Any]] = (),
+) -> None:
+    """Close pipe streams whose reader thread is absent or already finished."""
+    if threads:
+        for thread, stream in threads:
+            if stream is not None and (thread is None or not thread.is_alive()):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        return
+    for name in ('stdout', 'stderr', 'stdin'):
+        stream = getattr(proc, name, None)
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
 
 
 def spawn_managed_process(cmd: Sequence[str] | str, **popen_kwargs: Any) -> subprocess.Popen[Any]:
@@ -286,36 +319,35 @@ def spawn_managed_process(cmd: Sequence[str] | str, **popen_kwargs: Any) -> subp
     kwargs['creationflags'] = base_flags | create_new_group | _CREATE_SUSPENDED
     proc = subprocess.Popen(cmd, **kwargs)  # noqa: S603
     state = _state_for_proc(proc)
-    job, job_err = _create_and_assign_windows_job(proc)
-    if job is None:
-        # Fail closed: never resume a process whose Job Object failed to bind,
-        # otherwise a fast-exiting wrapper could leak unmonitored descendants.
-        try:
-            proc.kill()
-            proc.wait(timeout=2)
-        except Exception:
-            pass
+    job: int | None = None
+    try:
+        job, job_err = _create_and_assign_windows_job(proc)
+        if job is None:
+            # Fail closed: never resume a process whose Job Object failed to bind,
+            # otherwise a fast-exiting wrapper could leak unmonitored descendants.
+            raise RuntimeError(f'failed to bind Windows Job Object for process {proc.pid}: {job_err}')
         with state.lock:
-            state.reaped = proc.returncode is not None
-            state.done.set()
-        raise RuntimeError(f'failed to bind Windows Job Object for process {proc.pid}: {job_err}')
-    with state.lock:
-        state.job_handle = job
-    if not _resume_windows_process(proc):
-        _terminate_windows_job(job)
-        _close_windows_job(job)
+            state.job_handle = job
+        if not _resume_windows_process(proc):
+            raise RuntimeError(f'failed to resume suspended Windows child process {proc.pid}')
+        return proc
+    except BaseException:
         with state.lock:
+            bound_job = state.job_handle or job
             state.job_handle = None
+        if bound_job is not None:
+            _terminate_windows_job(bound_job)
+            _close_windows_job(bound_job)
         try:
             proc.kill()
             proc.wait(timeout=2)
         except Exception:
             pass
+        _close_pipes_if_idle(proc)
         with state.lock:
             state.reaped = proc.returncode is not None
             state.done.set()
-        raise RuntimeError(f'failed to resume suspended Windows child process {proc.pid}')
-    return proc
+        raise
 
 
 def register_managed_process(proc: subprocess.Popen[Any]) -> None:
@@ -386,26 +418,27 @@ def _pgroup_has_live_members(pgid: int, *, timeout: float = 1.0) -> tuple[bool |
     proc_root = Path('/proc')
     if proc_root.is_dir():
         try:
-            for entry in os.scandir(proc_root):
-                if not entry.name.isdigit():
-                    continue
-                try:
-                    stat_text = (proc_root / entry.name / 'stat').read_text(encoding='utf-8', errors='replace')
-                except OSError:
-                    continue
-                rparen = stat_text.rfind(')')
-                if rparen == -1:
-                    continue
-                fields = stat_text[rparen + 2:].split()
-                if len(fields) < 3:
-                    continue
-                state = fields[0]
-                try:
-                    member_pgid = int(fields[2])
-                except ValueError:
-                    continue
-                if member_pgid == pgid and state != 'Z':
-                    return True, False
+            with os.scandir(proc_root) as entries:
+                for entry in entries:
+                    if not entry.name.isdigit():
+                        continue
+                    try:
+                        stat_text = (proc_root / entry.name / 'stat').read_text(encoding='utf-8', errors='replace')
+                    except OSError:
+                        continue
+                    rparen = stat_text.rfind(')')
+                    if rparen == -1:
+                        continue
+                    fields = stat_text[rparen + 2:].split()
+                    if len(fields) < 3:
+                        continue
+                    state = fields[0]
+                    try:
+                        member_pgid = int(fields[2])
+                    except ValueError:
+                        continue
+                    if member_pgid == pgid and state != 'Z':
+                        return True, False
             return False, False
         except OSError:
             pass
@@ -474,6 +507,8 @@ def wait_for_process_exit(proc: subprocess.Popen[Any], *, timeout: float | None 
 
         remaining = None if deadline is None else (deadline - time.monotonic())
         if remaining is not None and remaining <= 0:
+            if state.done.is_set() and proc.returncode is not None:
+                return proc.returncode
             raise subprocess.TimeoutExpired(cmd=getattr(proc, 'args', '<proc>'), timeout=timeout or 0.0)
 
         if owned_by_teardown:
@@ -481,7 +516,7 @@ def wait_for_process_exit(proc: subprocess.Popen[Any], *, timeout: float | None 
             state.done.wait(timeout=min(wait_step, 0.1))
         else:
             sleep_for = 0.02 if remaining is None else min(0.02, remaining)
-            time.sleep(sleep_for)
+            state.done.wait(timeout=sleep_for)
 
 
 def _terminate_windows_tree(proc: subprocess.Popen[Any], state: _ProcessState, *, grace_sec: float) -> None:
@@ -570,6 +605,7 @@ def terminate_process_tree(
     still running.
     """
     state = _state_for_proc(proc)
+    job_to_cleanup: int | None = None
     with state.lock:
         if state.terminating:
             # Another caller is actively tearing down this process (including
@@ -578,13 +614,33 @@ def terminate_process_tree(
             wait_for_other = True
         elif state.reaped or proc.returncode is not None:
             state.reaped = True
-            state.done.set()
-            return
+            if state.job_handle is not None:
+                # Leader already exited/reaped, but a bound Windows Job Object
+                # may still own surviving descendants — tear it down cleanly.
+                job_to_cleanup = state.job_handle
+                state.job_handle = None
+                state.terminating = True
+                state.done.clear()
+                wait_for_other = False
+            else:
+                state.done.set()
+                return
         else:
             state.termination_requested = True
             state.terminating = True
             state.done.clear()
             wait_for_other = False
+
+    if job_to_cleanup is not None:
+        try:
+            _terminate_windows_job(job_to_cleanup)
+            _close_windows_job(job_to_cleanup)
+        finally:
+            with state.lock:
+                state.termination_requested = False
+                state.terminating = False
+                state.done.set()
+        return
 
     if wait_for_other:
         wait_limit = (max(grace_sec, 0.0) + 15.0) if join_timeout_sec is None else max(join_timeout_sec, 0.0)
@@ -627,9 +683,22 @@ def terminate_process_tree(
 
         if used_pg:
             sandbox_settle_deadline: float | None = None
+            poll_step = 0.02
             while True:
                 now = time.monotonic()
                 remaining = deadline - now
+                leader_state = _probe_leader_without_reap(proc.pid)
+                if leader_state == 'reaped':
+                    # External reap lost PGID ownership; never SIGKILL PGID.
+                    needs_sigkill = False
+                    break
+                if leader_state == 'running':
+                    # Leader itself is still running in pgid; skip spawning `ps`
+                    # or scanning `/proc` until it exits or the grace budget ends.
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.02, remaining))
+                    continue
                 live, timed_out = (
                     (None, True)
                     if ps_stalled
@@ -641,11 +710,6 @@ def terminate_process_tree(
                     needs_sigkill = False
                     break
                 if live is None:
-                    leader_state = _probe_leader_without_reap(proc.pid)
-                    if leader_state == 'reaped':
-                        # External reap lost PGID ownership; never SIGKILL PGID.
-                        needs_sigkill = False
-                        break
                     now = time.monotonic()
                     if leader_state == 'exited':
                         if sandbox_settle_deadline is None:
@@ -657,9 +721,11 @@ def terminate_process_tree(
                             sandbox_settle_deadline = min(deadline, now + 0.35)
                         if now >= sandbox_settle_deadline:
                             break
-                if time.monotonic() >= deadline:
+                now = time.monotonic()
+                if now >= deadline:
                     break
-                time.sleep(0.02)
+                time.sleep(min(poll_step, max(0.005, deadline - now)))
+                poll_step = min(0.08, poll_step * 1.5)
         else:
             try:
                 proc.wait(timeout=max(grace_sec, 0.0))
@@ -748,7 +814,20 @@ def run_managed_line_process(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    cancelled_during_spawn = bool(on_spawn(proc)) if on_spawn is not None else is_cancelled()
+    try:
+        cancelled_during_spawn = bool(on_spawn(proc)) if on_spawn is not None else is_cancelled()
+    except BaseException:
+        mark_termination_requested(proc)
+        terminate_process_tree(proc, grace_sec=0.5)
+        try:
+            wait_for_process_exit(proc, timeout=3.0)
+        except subprocess.TimeoutExpired:
+            pass
+        _close_pipes_if_idle(proc)
+        if on_cleanup is not None:
+            on_cleanup(proc)
+        raise
+
     if cancelled_during_spawn:
         mark_termination_requested(proc)
         terminate_process_tree(proc, grace_sec=2.0)
@@ -756,6 +835,7 @@ def run_managed_line_process(
             wait_for_process_exit(proc, timeout=3.0)
         except subprocess.TimeoutExpired:
             pass
+        _close_pipes_if_idle(proc)
         if on_cleanup is not None:
             on_cleanup(proc)
         return '', '', proc.returncode, False
@@ -800,6 +880,11 @@ def run_managed_line_process(
                             break
         except Exception:
             pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
 
     def _drain_stderr() -> None:
         stream = proc.stderr
@@ -820,6 +905,11 @@ def run_managed_line_process(
                     stderr_chunks.append(text)
         except Exception:
             pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
 
     stdout_thread = threading.Thread(target=_drain_stdout, daemon=True)
     stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
@@ -844,7 +934,7 @@ def run_managed_line_process(
                 mark_termination_requested(proc)
                 terminate_process_tree(proc, grace_sec=min(2.0, max(0.2, float(timeout_sec))))
                 break
-            step = min(0.05, max(0.01, deadline - now))
+            step = min(0.025, max(0.005, deadline - now))
             if stdout_thread.is_alive():
                 stdout_thread.join(timeout=step)
             else:
@@ -864,7 +954,7 @@ def run_managed_line_process(
                     terminate_process_tree(proc, grace_sec=min(2.0, max(0.2, float(timeout_sec))))
                     break
                 try:
-                    wait_for_process_exit(proc, timeout=min(0.05, remaining))
+                    wait_for_process_exit(proc, timeout=min(0.025, remaining))
                     break
                 except subprocess.TimeoutExpired:
                     continue
@@ -885,12 +975,7 @@ def run_managed_line_process(
         stdout_thread.join(timeout=2.0)
         stderr_thread.join(timeout=2.0)
         # Never call close() on a pipe whose daemon reader is still blocked.
-        for thread, stream in ((stdout_thread, proc.stdout), (stderr_thread, proc.stderr)):
-            if stream is not None and not thread.is_alive():
-                try:
-                    stream.close()
-                except Exception:
-                    pass
+        _close_pipes_if_idle(proc, ((stdout_thread, proc.stdout), (stderr_thread, proc.stderr)))
         if on_cleanup is not None:
             on_cleanup(proc)
 

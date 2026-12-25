@@ -212,3 +212,25 @@ def test_prepare_failure_releases_the_slot_for_retry(git_repo, tmp_path, isolate
     assert db.list_runs(task.id) == []
     worktrees.cleanup_worktree(task)
     db.close()
+
+
+def test_run_task_missing_task_releases_slot_and_lease(git_repo, tmp_path, isolated_config):
+    """If the task is deleted before the worker starts, _run_task must still free _active and its SQLite lease."""
+    from agent_mission_control.core.execution import ActiveProcess
+
+    db, _mission, _artifacts, _worktrees, _contexts, execution = _build(tmp_path, git_repo)
+    try:
+        missing_id = 'deleted-task-id'
+        with execution._lock:
+            execution._active[missing_id] = ActiveProcess(
+                task_id=missing_id, run_id='missing-run', process=None, worker=None, phase='running',
+            )
+        assert db.acquire_task_lease(missing_id, execution._lease_owner_id, 'review') is True
+        assert execution.is_active(missing_id) is True
+
+        execution._run_task(missing_id, 'missing-run', 1, 'prompt', 60)
+
+        assert execution.is_active(missing_id) is False
+        assert db.get_task_lease(missing_id) is None
+    finally:
+        db.close()

@@ -3,21 +3,30 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 from agent_mission_control.adapters.base import (
+    MAX_ERROR_MESSAGE_CHARS,
     AdapterEvent,
     RunnerAdapter,
+    categorize_cli_error,
+    redact_secrets,
     resolve_executable,
     validate_model_name,
     validate_reasoning_level,
 )
+from agent_mission_control.core.command_guard import BLOCKED_MARKER, forbidden_command_reason
 from agent_mission_control.core.models import Task
+
+_SHELL_TOOL_NAMES = frozenset({'bash', 'shell', 'run_command', 'run_shell', 'execute', 'terminal'})
 
 
 class CopilotAdapter(RunnerAdapter):
     name = 'copilot'
     executable = 'gh'
     supports_reasoning = False
+    doctor_timeout_sec = 15
+    probe_timeout_sec = 30
 
     def __init__(self, model: str | None = None, variant: str | None = None, reasoning: str | None = None):
         self.model = validate_model_name(model)
@@ -56,10 +65,12 @@ class CopilotAdapter(RunnerAdapter):
         try:
             obj = json.loads(stripped)
         except json.JSONDecodeError:
-            return [AdapterEvent(kind='agent.text', payload={'text': stripped})]
+            return [AdapterEvent(kind='agent.text', payload={'text': stripped.replace('\x00', '')})]
+        if not isinstance(obj, dict):
+            return []
 
         msg_type = obj.get('type', '')
-        data = obj.get('data', {})
+        data = obj.get('data') if isinstance(obj.get('data'), dict) else {}
 
         if msg_type == 'assistant.turn_start':
             return [AdapterEvent(kind='agent.step_start', payload={
@@ -68,29 +79,33 @@ class CopilotAdapter(RunnerAdapter):
             })]
 
         if msg_type == 'assistant.message':
-            content = data.get('content', '').strip()
-            if not content:
-                return []
+            content = str(data.get('content') or '').replace('\x00', '').strip()
+            tool_requests = data.get('toolRequests') if isinstance(data.get('toolRequests'), list) else []
             events: list[AdapterEvent] = []
-            events.append(AdapterEvent(kind='agent.text', payload={
-                'text': content,
-                'message_id': data.get('messageId'),
-            }))
-            # Handle tool requests within messages
-            for tool_req in data.get('toolRequests', []):
-                events.append(AdapterEvent(kind='agent.tool_use', payload={
-                    'tool': tool_req.get('tool', {}).get('name', ''),
-                    'status': 'requested',
-                    'title': tool_req.get('tool', {}).get('name', ''),
+            if content:
+                events.append(AdapterEvent(kind='agent.text', payload={
+                    'text': content,
+                    'message_id': data.get('messageId'),
                 }))
+            for tool_req in tool_requests:
+                if not isinstance(tool_req, dict):
+                    continue
+                events.append(self._tool_request_event(tool_req))
             return events
 
         if msg_type == 'assistant.tool_result':
-            return [AdapterEvent(kind='agent.tool_use', payload={
-                'tool': data.get('toolName', ''),
+            raw_result = str(data.get('result') or '')
+            payload: dict[str, Any] = {
+                'tool': str(data.get('toolName') or ''),
                 'status': 'completed',
-                'output_preview': str(data.get('result', ''))[:360],
-            })]
+                'output_preview': self._truncate(redact_secrets(raw_result), 360),
+            }
+            level = 'info'
+            if BLOCKED_MARKER in raw_result:
+                payload['policy_violation'] = True
+                payload['warning_reason'] = 'command was blocked by static review policy'
+                level = 'error'
+            return [AdapterEvent(kind='agent.tool_use', level=level, payload=payload)]
 
         if msg_type == 'assistant.turn_end':
             return [AdapterEvent(kind='agent.step_finish', payload={
@@ -98,12 +113,70 @@ class CopilotAdapter(RunnerAdapter):
                 'turn_id': data.get('turnId'),
             })]
 
+        if msg_type in ('error', 'session.error', 'assistant.error'):
+            raw_err = data.get('message') or obj.get('message') or data.get('error') or obj.get('error') or 'copilot error'
+            if isinstance(raw_err, dict):
+                raw_err = raw_err.get('message') or str(raw_err)
+            safe_msg = self._truncate(redact_secrets(str(raw_err)), MAX_ERROR_MESSAGE_CHARS)
+            payload = {
+                'error_type': str(msg_type),
+                'error_message': safe_msg,
+            }
+            category = categorize_cli_error(safe_msg)
+            if category:
+                payload['error_category'] = category
+            return [AdapterEvent(kind='agent.error', level='error', payload=payload)]
+
         if msg_type == 'result':
-            return [AdapterEvent(kind='agent.step_finish', payload={
+            events = []
+            exit_code = obj.get('exitCode')
+            raw_err = obj.get('error') or data.get('error')
+            if isinstance(exit_code, int) and exit_code != 0 and raw_err:
+                err_msg = raw_err.get('message') if isinstance(raw_err, dict) else str(raw_err)
+                safe_msg = self._truncate(redact_secrets(str(err_msg)), MAX_ERROR_MESSAGE_CHARS)
+                err_payload: dict[str, Any] = {
+                    'error_type': 'result.error',
+                    'error_message': safe_msg,
+                    'exit_code': exit_code,
+                }
+                category = categorize_cli_error(safe_msg, exit_code=exit_code)
+                if category:
+                    err_payload['error_category'] = category
+                events.append(AdapterEvent(kind='agent.error', level='error', payload=err_payload))
+            events.append(AdapterEvent(kind='agent.step_finish', payload={
                 'reason': 'completed',
-                'exit_code': obj.get('exitCode'),
+                'exit_code': exit_code,
                 'session_id': obj.get('sessionId'),
-            })]
+            }))
+            return events
 
         # Ignore ephemeral session events (mcp_server_status, tools_updated, etc.)
         return []
+
+    def _tool_request_event(self, tool_req: dict[str, Any]) -> AdapterEvent:
+        tool_obj = tool_req.get('tool') if isinstance(tool_req.get('tool'), dict) else {}
+        tool_name = str(tool_obj.get('name') or tool_req.get('name') or '')
+        payload: dict[str, Any] = {
+            'tool': tool_name,
+            'status': 'requested',
+            'title': tool_name,
+        }
+        level = 'info'
+        if tool_name.lower() in _SHELL_TOOL_NAMES:
+            raw_args = tool_req.get('arguments') or tool_req.get('input') or tool_obj.get('arguments')
+            if isinstance(raw_args, str):
+                try:
+                    raw_args = json.loads(raw_args)
+                except json.JSONDecodeError:
+                    raw_args = {'command': raw_args}
+            command = ''
+            if isinstance(raw_args, dict):
+                command = str(raw_args.get('command') or raw_args.get('cmd') or '').strip()
+            if command:
+                payload['command_preview'] = self._truncate(command, 220)
+                reason = forbidden_command_reason(command)
+                if reason:
+                    payload['policy_violation'] = True
+                    payload['warning_reason'] = reason
+                    level = 'error'
+        return AdapterEvent(kind='agent.tool_use', level=level, payload=payload)

@@ -8,6 +8,9 @@ class OpenCodeAdapter(RunnerAdapter):
     name = 'opencode'
     executable = 'opencode'
     supports_reasoning = False
+    doctor_timeout_sec = 15
+    # OpenCode's background service cold-start can exceed 60s.
+    probe_timeout_sec = 150
 
     def __init__(self, model: str | None = None, variant: str | None = None, reasoning: str | None = None):
         self.model = validate_model_name(model)

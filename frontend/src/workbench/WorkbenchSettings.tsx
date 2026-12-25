@@ -3,14 +3,23 @@ import { labelFor, type Messages } from '../i18n'
 import {
   buildSaveConfigPayload,
   resolveReasoningOptions,
-  savedForAgent,
   type BackendCapability,
   type CheckAgentResponse,
   type EffectiveSettingsResponse,
   type SavedConfig,
 } from '../runSettings'
+import { AgentSettingsCard } from './AgentSettingsCard'
 import { api } from './api'
 import { ChevronLeftIcon, InfoIcon, WarningIcon } from './Icons'
+import {
+  buildAgentCardRows,
+  buildInitialAgentDrafts,
+  diffSettingsDraft,
+  displayNameFor,
+  KNOWN_AGENTS,
+  patchAgentDraft,
+  type AgentDraftMap,
+} from './settingsDraft'
 import type { StorageInfo } from './types'
 
 type Section = 'model' | 'storage' | 'about'
@@ -22,48 +31,6 @@ type Props = {
   onSaved?: (config: SavedConfig) => void
 }
 
-const KNOWN_AGENTS: { name: string; display: string; install: string }[] = [
-  { name: 'codex', display: 'Codex CLI', install: 'npm install -g @openai/codex' },
-  { name: 'claude-code', display: 'Claude Code', install: 'npm install -g @anthropic-ai/claude-code' },
-  { name: 'opencode', display: 'OpenCode', install: 'npm install -g opencode-ai' },
-  { name: 'copilot', display: 'Copilot CLI', install: 'gh extension install github/gh-copilot' },
-]
-
-function displayNameFor(agent: string): string {
-  const found = KNOWN_AGENTS.find((a) => a.name === agent)
-  return found ? found.display : agent
-}
-
-function modelSourceText(t: Messages, source?: BackendCapability['models_source'], count = 0): string {
-  switch (source) {
-    case 'cli':
-      return t.settings.modelSource.cli
-    case 'catalog_cache':
-      return t.settings.modelSource.catalog_cache
-    case 'cache':
-      return t.settings.modelSource.cache
-    case 'config':
-      return t.settings.modelSource.config
-    default:
-      return count > 0 ? t.settings.modelSource.unknown : t.settings.modelSource.unreadable
-  }
-}
-
-function reasoningSourceText(t: Messages, source?: string): string {
-  switch (source) {
-    case 'cache':
-      return t.settings.reasoningSource.cache
-    case 'cli_help':
-      return t.settings.reasoningSource.cli_help
-    case 'config':
-      return t.settings.reasoningSource.config
-    case 'unsupported':
-      return t.settings.reasoningSource.unsupported
-    default:
-      return t.settings.reasoningSource.unknown
-  }
-}
-
 export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
   const [section, setSection] = useState<Section>('model')
   const [backends, setBackends] = useState<BackendCapability[]>([])
@@ -72,7 +39,7 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
   const [storage, setStorage] = useState<StorageInfo | null>(null)
   const [selectedRepo, setSelectedRepo] = useState(repoPaths[0] ?? '')
   const [defaultAgent, setDefaultAgent] = useState('')
-  const [draftByAgent, setDraftByAgent] = useState<Record<string, { model: string; reasoning: string }>>({})
+  const [draftByAgent, setDraftByAgent] = useState<AgentDraftMap>({})
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -92,14 +59,9 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
       const detected = detectData.backends ?? []
       setBackends(detected)
       setSaved(currentData.config)
-      const initialDefault = currentData.config.backend || detected[0]?.name || ''
-      setDefaultAgent(initialDefault)
-      const nextDraft: Record<string, { model: string; reasoning: string }> = {}
-      for (const b of detected) {
-        const s = savedForAgent(currentData.config, b.name)
-        nextDraft[b.name] = { model: s.model, reasoning: s.reasoning }
-      }
-      setDraftByAgent(nextDraft)
+      const initial = buildInitialAgentDrafts(detected, currentData.config)
+      setDefaultAgent(initial.defaultAgent)
+      setDraftByAgent(initial.draftByAgent)
     } catch {
       setLoadError(true)
     } finally {
@@ -144,78 +106,35 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
     return map
   }, [backends])
 
-  const cardRows = useMemo(() => {
-    const seen = new Set<string>()
-    const rows: { name: string; cap: BackendCapability | undefined; install?: string }[] = []
-    for (const b of backends) {
-      seen.add(b.name)
-      const meta = KNOWN_AGENTS.find((a) => a.name === b.name)
-      rows.push({ name: b.name, cap: b, install: meta?.install })
-    }
-    for (const known of KNOWN_AGENTS) {
-      if (!seen.has(known.name)) {
-        rows.push({ name: known.name, cap: undefined, install: known.install })
-      }
-    }
-    return rows
-  }, [backends])
-
-  const savedBackendMissing = Boolean(
-    saved?.backend && backends.length > 0 && !detectedByName.has(saved.backend),
+  const cardRows = useMemo(() => buildAgentCardRows(backends), [backends])
+  const draftDiff = useMemo(
+    () => diffSettingsDraft(saved, defaultAgent, draftByAgent, backends),
+    [saved, defaultAgent, draftByAgent, backends],
   )
-  const selectedIsInstalled = Boolean(defaultAgent && detectedByName.has(defaultAgent))
-  const activeDraft = draftByAgent[defaultAgent] ?? { model: '', reasoning: '' }
-  const savedDefaultDraft = useMemo(() => savedForAgent(saved, defaultAgent), [saved, defaultAgent])
-
-  const isDirty = useMemo(() => {
-    if (!saved || !selectedIsInstalled) return false
-    if (defaultAgent !== (saved.backend || '')) return true
-    if (activeDraft.model !== savedDefaultDraft.model) return true
-    const cap = detectedByName.get(defaultAgent)
-    const opts = resolveReasoningOptions(cap, activeDraft.model)
-    if (opts.supported && activeDraft.reasoning !== savedDefaultDraft.reasoning) return true
-    return false
-  }, [saved, selectedIsInstalled, defaultAgent, activeDraft, savedDefaultDraft, detectedByName])
 
   const updateAgentDraft = (agentName: string, patch: Partial<{ model: string; reasoning: string }>) => {
-    setDraftByAgent((prev) => {
-      const curr = prev[agentName] ?? { model: '', reasoning: '' }
-      const next = { ...curr, ...patch }
-      if (patch.model !== undefined) {
-        const cap = detectedByName.get(agentName)
-        const opts = resolveReasoningOptions(cap, patch.model)
-        if (next.reasoning && (!opts.supported || (opts.levels.length > 0 && !opts.levels.includes(next.reasoning)))) {
-          next.reasoning = ''
-        }
-      }
-      return { ...prev, [agentName]: next }
-    })
+    setDraftByAgent((prev) => patchAgentDraft(prev, agentName, patch, detectedByName.get(agentName)))
   }
 
   const handleDiscard = () => {
     if (!saved) return
-    setDefaultAgent(saved.backend || backends[0]?.name || '')
-    const reset: Record<string, { model: string; reasoning: string }> = {}
-    for (const b of backends) {
-      const s = savedForAgent(saved, b.name)
-      reset[b.name] = { model: s.model, reasoning: s.reasoning }
-    }
-    setDraftByAgent(reset)
+    const reset = buildInitialAgentDrafts(backends, saved)
+    setDefaultAgent(reset.defaultAgent)
+    setDraftByAgent(reset.draftByAgent)
     setBanner(null)
   }
 
   const handleSave = async () => {
-    if (!selectedIsInstalled || saving) return
+    if (!draftDiff.selectedIsInstalled || saving) return
     setSaving(true)
     setBanner(null)
     try {
-      const cap = detectedByName.get(defaultAgent)
-      const opts = resolveReasoningOptions(cap, activeDraft.model)
+      const { activeDraft, reasoningOptions } = draftDiff
       const payload = buildSaveConfigPayload(
         defaultAgent,
         activeDraft.model,
         activeDraft.reasoning,
-        opts.supported,
+        reasoningOptions.supported,
       )
       await api('/api/config/save', {
         method: 'POST',
@@ -227,7 +146,10 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
         onSaved?.(curData.config)
       }
       const modelLabel = activeDraft.model || t.settings.agentDefault
-      const suffix = opts.supported && activeDraft.reasoning ? `${modelLabel} · ${activeDraft.reasoning}` : modelLabel
+      const suffix =
+        reasoningOptions.supported && activeDraft.reasoning
+          ? `${modelLabel} · ${activeDraft.reasoning}`
+          : modelLabel
       setBanner({
         tone: 'info',
         text: t.settings.saved(displayNameFor(defaultAgent), suffix),
@@ -315,7 +237,10 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
       <div className="wb-settings-main">
         <div className="wb-settings-content">
           {banner && (
-            <div role={banner.tone === 'error' ? 'alert' : 'status'} className={`wb-alert ${banner.tone === 'error' ? 'wb-alert-error' : 'wb-alert-info'}`}>
+            <div
+              role={banner.tone === 'error' ? 'alert' : 'status'}
+              className={`wb-alert ${banner.tone === 'error' ? 'wb-alert-error' : 'wb-alert-info'}`}
+            >
               {banner.text}
             </div>
           )}
@@ -353,7 +278,7 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
                 </div>
               ) : (
                 <>
-                  {savedBackendMissing && saved?.backend && (
+                  {draftDiff.savedBackendMissing && saved?.backend && (
                     <div role="alert" className="wb-alert wb-alert-warn">
                       <WarningIcon size={15} />
                       <span>{t.settings.savedAgentMissing(displayNameFor(saved.backend))}</span>
@@ -368,134 +293,30 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
                   </div>
 
                   <div className="wb-agent-grid">
-                    {cardRows.map(({ name, cap, install }) => {
-                      const available = Boolean(cap)
-                      const isDefault = defaultAgent === name
-                      const isSavedCurrent = saved?.backend === name
-                      const draft = draftByAgent[name] ?? { model: '', reasoning: '' }
-                      const opts = resolveReasoningOptions(cap, draft.model)
-                      const check = checkResults[name]
-                      const customSavedModel = Boolean(draft.model && cap && !cap.models.includes(draft.model))
-                      return (
-                        <div
-                          key={name}
-                          className={`wb-agent-card ${isDefault ? 'selected' : ''} ${!available ? 'uninstalled' : ''}`}
-                        >
-                          <div className="wb-agent-card-top">
-                            <label className="wb-agent-radio">
-                              <input
-                                type="radio"
-                                name="default-agent"
-                                checked={isDefault}
-                                disabled={!available}
-                                onChange={() => setDefaultAgent(name)}
-                              />
-                              <span className="wb-agent-name">{displayNameFor(name)}</span>
-                              {isSavedCurrent && (
-                                <span className="wb-pill wb-pill-accent">{t.settings.current}</span>
-                              )}
-                              {isDefault && !isSavedCurrent && (
-                                <span className="wb-pill wb-pill-warn">{t.workbench.unsaved}</span>
-                              )}
-                            </label>
-                            <span className="wb-agent-installed">
-                              <span className={`wb-dot ${available ? 'ok' : 'muted'}`} />
-                              {available ? t.workbench.installed : t.workbench.notInstalled}
-                            </span>
-                          </div>
-                          <div className="wb-mono wb-xs wb-t3 wb-agent-version">
-                            {cap ? (cap.version || t.settings.versionUnknown) : (install || '')}
-                          </div>
-
-                          <div className="wb-agent-controls">
-                            <div className="wb-agent-control">
-                              <span className="wb-cap">{t.newReview.model}</span>
-                              <select
-                                aria-label={`${name} ${t.newReview.model}`}
-                                className="wb-select wb-select-sm"
-                                value={draft.model}
-                                disabled={!available}
-                                onChange={(e) => {
-                                  setDefaultAgent(name)
-                                  updateAgentDraft(name, { model: e.target.value })
-                                }}
-                              >
-                                <option value="">{t.settings.agentDefault}</option>
-                                {(cap?.models ?? []).map((m) => (
-                                  <option key={m} value={m}>
-                                    {m}
-                                  </option>
-                                ))}
-                                {customSavedModel && (
-                                  <option value={draft.model}>
-                                    {draft.model} ({t.settings.customModelHint})
-                                  </option>
-                                )}
-                              </select>
-                            </div>
-
-                            <div className="wb-agent-control">
-                              <span className="wb-cap">{t.newReview.reasoning}</span>
-                              {available && opts.supported ? (
-                                <select
-                                  aria-label={`${name} ${t.newReview.reasoning}`}
-                                  className="wb-select wb-select-sm"
-                                  value={draft.reasoning}
-                                  onChange={(e) => {
-                                    setDefaultAgent(name)
-                                    updateAgentDraft(name, { reasoning: e.target.value })
-                                  }}
-                                >
-                                  <option value="">
-                                    {opts.defaultLevel
-                                      ? t.settings.modelDefaultWithLevel(opts.defaultLevel)
-                                      : t.settings.modelDefault}
-                                  </option>
-                                  {opts.levels.map((lvl) => (
-                                    <option key={lvl} value={lvl}>
-                                      {lvl}
-                                    </option>
-                                  ))}
-                                </select>
-                              ) : (
-                                <div className="wb-disabled-field">{t.workbench.notSupported}</div>
-                              )}
-                            </div>
-
-                            <div className="wb-agent-control wb-agent-check-col">
-                              <span className="wb-cap">&nbsp;</span>
-                              <button
-                                type="button"
-                                className="wb-btn wb-btn-secondary wb-btn-sm"
-                                disabled={!cap || checkingAgent === name}
-                                onClick={() => cap && void handleCheckAgent(cap)}
-                              >
-                                {checkingAgent === name ? t.settings.checkingAgent : t.settings.checkAgent}
-                              </button>
-                            </div>
-                          </div>
-
-                          {cap && (
-                            <div className="wb-xs wb-t3 wb-agent-foot">
-                              <span>{modelSourceText(t, cap.models_source, cap.model_count)}</span>
-                              {' · '}
-                              <span>
-                                {opts.supported && opts.levels.length > 0
-                                  ? `${t.workbench.levelsCount(opts.levels.length, opts.defaultLevel)} · ${reasoningSourceText(t, cap.reasoning_source)}`
-                                  : reasoningSourceText(t, cap.reasoning_source)}
-                              </span>
-                            </div>
-                          )}
-
-                          {check && (
-                            <div className={`wb-check-result ${check.ok ? 'ok' : 'error'}`}>
-                              <strong>{check.ok ? t.settings.checkPassed : t.settings.checkFailed}:</strong>{' '}
-                              {check.message}
-                            </div>
-                          )}
-                        </div>
-                      )
-                    })}
+                    {cardRows.map(({ name, cap, install }) => (
+                      <AgentSettingsCard
+                        key={name}
+                        name={name}
+                        cap={cap}
+                        install={install}
+                        isDefault={defaultAgent === name}
+                        isSavedCurrent={saved?.backend === name}
+                        draft={draftByAgent[name] ?? { model: '', reasoning: '' }}
+                        checking={checkingAgent === name}
+                        check={checkResults[name]}
+                        t={t}
+                        onSelectDefault={setDefaultAgent}
+                        onChangeModel={(agent, model) => {
+                          setDefaultAgent(agent)
+                          updateAgentDraft(agent, { model })
+                        }}
+                        onChangeReasoning={(agent, reasoning) => {
+                          setDefaultAgent(agent)
+                          updateAgentDraft(agent, { reasoning })
+                        }}
+                        onCheckAgent={(targetCap) => void handleCheckAgent(targetCap)}
+                      />
+                    ))}
                   </div>
 
                   <div className="wb-info-strip">
@@ -530,7 +351,7 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
                       <span className="wb-t2">{t.detail.agent}</span>
                       <span className="wb-b">
                         {defaultAgent || effectiveAgent || '—'}
-                        {defaultAgent !== (saved?.backend || '') && (
+                        {draftDiff.agentChanged && (
                           <span className="wb-pill wb-pill-warn wb-ml-sm">{t.workbench.unsaved}</span>
                         )}
                       </span>
@@ -541,8 +362,8 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
                     <div className="wb-kv-row wb-kv-row-3">
                       <span className="wb-t2">{t.detail.roundModel}</span>
                       <span className="wb-b">
-                        {activeDraft.model || effectiveModel || t.settings.agentDefault}
-                        {activeDraft.model !== savedDefaultDraft.model && (
+                        {draftDiff.activeDraft.model || effectiveModel || t.settings.agentDefault}
+                        {draftDiff.modelChanged && (
                           <span className="wb-pill wb-pill-warn wb-ml-sm">{t.workbench.unsaved}</span>
                         )}
                       </span>
@@ -553,8 +374,8 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
                     <div className="wb-kv-row wb-kv-row-3">
                       <span className="wb-t2">{t.detail.roundReasoning}</span>
                       <span className="wb-b">
-                        {activeDraft.reasoning || effectiveReasoning || t.settings.modelDefault}
-                        {activeDraft.reasoning !== savedDefaultDraft.reasoning && (
+                        {draftDiff.activeDraft.reasoning || effectiveReasoning || t.settings.modelDefault}
+                        {draftDiff.reasoningChanged && (
                           <span className="wb-pill wb-pill-warn wb-ml-sm">{t.workbench.unsaved}</span>
                         )}
                       </span>
@@ -629,7 +450,7 @@ export function WorkbenchSettings({ repoPaths, t, onBack, onSaved }: Props) {
           )}
         </div>
 
-        {section === 'model' && !loadError && !loading && backends.length > 0 && isDirty && (
+        {section === 'model' && !loadError && !loading && backends.length > 0 && draftDiff.isDirty && (
           <div className="wb-sticky-save-bar">
             <div className="wb-sticky-save-left">
               <span className="wb-dot warn" />

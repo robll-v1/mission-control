@@ -9,7 +9,26 @@ from pathlib import Path
 from agent_mission_control.core.proc import run_git
 from agent_mission_control.core.path_filter import filter_review_paths, filter_unified_diff
 
-_SAFE_GIT_FLAGS = ('-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=', '--no-optional-locks')
+_SAFE_GIT_FLAGS = (
+    '-c', 'core.fsmonitor=false',
+    '-c', 'core.hooksPath=',
+    '-c', 'diff.external=',
+    '-c', 'core.sshCommand=false',
+    '--no-optional-locks',
+)
+
+
+def _validate_git_ref(ref: str, *, label: str = 'base revision') -> str:
+    cleaned = (ref or '').strip()
+    if (
+        not cleaned
+        or len(cleaned) > 512
+        or cleaned.startswith('-')
+        or '\x00' in cleaned
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+    ):
+        raise ValueError(f'invalid {label}: {ref!r}')
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -57,7 +76,10 @@ def detect_dirty_submodules(repo_path: str) -> list[str]:
 
     dirty: list[str] = []
     for sub_rel in sorted(set(submodule_paths)):
-        sub_dir = (repo / sub_rel).resolve()
+        raw_sub = repo / sub_rel
+        if raw_sub.is_symlink():
+            continue
+        sub_dir = raw_sub.resolve()
         try:
             sub_dir.relative_to(repo)
         except ValueError:
@@ -80,11 +102,13 @@ def detect_dirty_submodules(repo_path: str) -> list[str]:
 
 def resolve_base_branch(repo_path: str, requested_base: str | None = None) -> str:
     requested = (requested_base or '').strip()
+    if requested:
+        _validate_git_ref(requested, label='base revision')
     candidates = [requested] if requested else ['main', 'master', 'origin/main', 'origin/master']
     for candidate in candidates:
         result = run_git(
             repo_path,
-            ['rev-parse', '--verify', '--quiet', f'{candidate}^{{commit}}'],
+            [*_SAFE_GIT_FLAGS, 'rev-parse', '--verify', '--quiet', '--end-of-options', f'{candidate}^{{commit}}'],
             timeout=10,
         )
         if result.returncode == 0:
@@ -95,35 +119,45 @@ def resolve_base_branch(repo_path: str, requested_base: str | None = None) -> st
 
 
 def get_local_changed_files(repo_path: str, base: str) -> list[str]:
+    safe_base = _validate_git_ref(base, label='base revision')
     files: set[str] = set()
     commands = [
-        ['diff', '--name-only', f'{base}...HEAD'],
-        ['diff', '--cached', '--name-only'],
-        ['diff', '--name-only'],
-        ['ls-files', '--others', '--exclude-standard'],
+        [*_SAFE_GIT_FLAGS, '-c', 'core.quotepath=false', 'diff', '--name-only', '-z', f'{safe_base}...HEAD', '--'],
+        [*_SAFE_GIT_FLAGS, '-c', 'core.quotepath=false', 'diff', '--cached', '--name-only', '-z', '--'],
+        [*_SAFE_GIT_FLAGS, '-c', 'core.quotepath=false', 'diff', '--name-only', '-z', '--'],
+        [*_SAFE_GIT_FLAGS, '-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '-z'],
     ]
     for args in commands:
         result = run_git(repo_path, args, timeout=30)
         if result.returncode == 0:
-            files.update(line.strip() for line in result.stdout.splitlines() if line.strip())
+            files.update(path for path in result.stdout.split('\0') if path)
     return sorted(files)
 
 
 def get_local_diff(repo_path: str, base: str) -> str:
+    safe_base = _validate_git_ref(base, label='base revision')
     parts: list[str] = []
     commands = [
-        ['diff', f'{base}...HEAD'],
-        ['diff', '--cached'],
-        ['diff'],
+        [*_SAFE_GIT_FLAGS, '-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', f'{safe_base}...HEAD', '--'],
+        [*_SAFE_GIT_FLAGS, '-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--cached', '--'],
+        [*_SAFE_GIT_FLAGS, '-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--'],
     ]
     for args in commands:
         result = run_git(repo_path, args, timeout=60)
         if result.returncode == 0 and result.stdout.strip():
             parts.append(result.stdout)
-    untracked = run_git(repo_path, ['ls-files', '--others', '--exclude-standard'], timeout=30)
+    untracked = run_git(
+        repo_path,
+        [*_SAFE_GIT_FLAGS, '-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '-z'],
+        timeout=30,
+    )
     if untracked.returncode == 0:
-        for path in (line.strip() for line in untracked.stdout.splitlines() if line.strip()):
-            result = run_git(repo_path, ['diff', '--no-index', '--', '/dev/null', path], timeout=60)
+        for path in (p for p in untracked.stdout.split('\0') if p):
+            result = run_git(
+                repo_path,
+                [*_SAFE_GIT_FLAGS, '-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--no-index', '--', '/dev/null', path],
+                timeout=60,
+            )
             # git diff --no-index returns 1 when it successfully finds differences.
             if result.returncode in (0, 1) and result.stdout.strip():
                 parts.append(result.stdout)
@@ -138,53 +172,55 @@ def capture_local_snapshot(
 ) -> tuple[str, str, str, list[str], str]:
     """Capture the current worktree in a commit without touching its real index."""
     repo = str(Path(repo_path).resolve())
-    head = run_git(repo, ['rev-parse', 'HEAD'], timeout=10)
-    if head.returncode:
-        raise RuntimeError(head.stderr.strip() or 'failed to resolve repository HEAD')
+    head = run_git(repo, [*_SAFE_GIT_FLAGS, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], timeout=10)
+    if head.returncode or not head.stdout.strip():
+        raise RuntimeError('repository has no commits yet (unborn HEAD)')
     head_sha = head.stdout.strip()
-    fd, index_path = tempfile.mkstemp(prefix='amc-index-')
-    os.close(fd)
+    tmp_dir = tempfile.mkdtemp(prefix='amc-index-')
+    index_path = os.path.join(tmp_dir, 'index')
     env = os.environ.copy()
     env['GIT_INDEX_FILE'] = index_path
     try:
-        unmerged = run_git(repo, ['ls-files', '--unmerged'], timeout=20)
+        unmerged = run_git(repo, [*_SAFE_GIT_FLAGS, 'ls-files', '--unmerged'], timeout=20)
         if unmerged.returncode:
             raise RuntimeError(unmerged.stderr.strip() or 'failed to inspect repository index')
         if unmerged.stdout.strip():
             raise RuntimeError('cannot capture local review snapshot while the git index has unresolved conflicts')
-        real_index = run_git(repo, ['rev-parse', '--git-path', 'index'], timeout=10)
+        real_index = run_git(repo, [*_SAFE_GIT_FLAGS, 'rev-parse', '--git-path', 'index'], timeout=10)
         if real_index.returncode:
             raise RuntimeError(real_index.stderr.strip() or 'failed to locate repository index')
-        real_index_path = Path(real_index.stdout.strip())
+        real_index_path = Path(real_index.stdout.rstrip('\r\n'))
         if not real_index_path.is_absolute():
             real_index_path = Path(repo) / real_index_path
         if real_index_path.exists():
             shutil.copyfile(real_index_path, index_path)
         else:
-            read_tree = run_git(repo, ['read-tree', head_sha], timeout=30, env=env)
+            read_tree = run_git(repo, [*_SAFE_GIT_FLAGS, 'read-tree', head_sha], timeout=30, env=env)
             if read_tree.returncode:
                 raise RuntimeError(read_tree.stderr.strip() or 'failed to initialize temporary git index')
         pathspecs = ['.']
         excluded_paths: list[str] = []
         exclusions = ['.amc/reviews', *(generated_paths or [])]
-        for generated in dict.fromkeys(path.rstrip('/') for path in exclusions if path):
-            tracked = run_git(repo, ['ls-tree', '-r', '--name-only', '-z', head_sha, '--', generated], timeout=20)
+        for generated in dict.fromkeys(path.rstrip('/') for path in exclusions if path and '\x00' not in path):
+            tracked = run_git(
+                repo, [*_SAFE_GIT_FLAGS, 'ls-tree', '-r', '--name-only', '-z', head_sha, '--', generated], timeout=20,
+            )
             if tracked.returncode:
                 raise RuntimeError(tracked.stderr.strip() or f'failed to inspect generated path {generated}')
             if tracked.stdout:
                 continue
             excluded_paths.append(generated)
-            pathspecs.extend((f':(exclude){generated}/**', f':(exclude){generated}'))
+            pathspecs.append(f':(exclude,literal){generated}')
         if excluded_paths:
             remove_generated = run_git(
-                repo, ['rm', '-r', '-f', '--cached', '--ignore-unmatch', '--', *excluded_paths], timeout=60, env=env,
+                repo, [*_SAFE_GIT_FLAGS, 'rm', '-r', '-f', '--cached', '--ignore-unmatch', '--', *excluded_paths], timeout=60, env=env,
             )
             if remove_generated.returncode:
                 raise RuntimeError(remove_generated.stderr.strip() or 'failed to exclude generated files from snapshot')
-        add = run_git(repo, ['add', '-A', '--', *pathspecs], timeout=120, env=env)
+        add = run_git(repo, [*_SAFE_GIT_FLAGS, 'add', '-A', '--', *pathspecs], timeout=120, env=env)
         if add.returncode:
             raise RuntimeError(add.stderr.strip() or 'failed to stage worktree snapshot')
-        tree = run_git(repo, ['write-tree'], timeout=30, env=env)
+        tree = run_git(repo, [*_SAFE_GIT_FLAGS, 'write-tree'], timeout=30, env=env)
         if tree.returncode:
             raise RuntimeError(tree.stderr.strip() or 'failed to write snapshot tree')
         tree_sha = tree.stdout.strip()
@@ -194,12 +230,21 @@ def capture_local_snapshot(
             'GIT_COMMITTER_NAME': 'Mission Control',
             'GIT_COMMITTER_EMAIL': 'mission-control@localhost',
         }
-        commit = run_git(repo, ['commit-tree', tree_sha, '-p', head_sha, '-m', 'Mission Control local review snapshot'], timeout=30, env=commit_env)
+        commit = run_git(
+            repo,
+            [*_SAFE_GIT_FLAGS, 'commit-tree', tree_sha, '-p', head_sha, '-m', 'Mission Control local review snapshot'],
+            timeout=30,
+            env=commit_env,
+        )
         if commit.returncode:
             raise RuntimeError(commit.stderr.strip() or 'failed to create snapshot commit')
         snapshot_sha = commit.stdout.strip()
         base_branch = resolve_base_branch(repo, base)
-        base_sha_result = run_git(repo, ['rev-parse', '--verify', f'{base_branch}^{{commit}}'], timeout=10)
+        base_sha_result = run_git(
+            repo,
+            [*_SAFE_GIT_FLAGS, 'rev-parse', '--verify', '--end-of-options', f'{base_branch}^{{commit}}'],
+            timeout=10,
+        )
         if base_sha_result.returncode:
             raise RuntimeError(base_sha_result.stderr.strip() or f'failed to resolve base {base_branch}')
         base_sha = base_sha_result.stdout.strip()
@@ -207,18 +252,22 @@ def capture_local_snapshot(
         # snapshot tree even if HEAD later moved forward (e.g. the user committed
         # the already-reviewed working-tree edits) so reviewed code is not
         # re-included in the incremental diff.
-        subj = run_git(repo, ['show', '-s', '--format=%s', base_sha], timeout=10)
+        subj = run_git(repo, [*_SAFE_GIT_FLAGS, 'show', '-s', '--format=%s', base_sha, '--'], timeout=10)
         if subj.returncode == 0 and subj.stdout.strip() == 'Mission Control local review snapshot':
             from_sha = base_sha
         else:
-            merge_base = run_git(repo, ['merge-base', base_sha, head_sha], timeout=20)
+            merge_base = run_git(repo, [*_SAFE_GIT_FLAGS, 'merge-base', base_sha, head_sha], timeout=20)
             if merge_base.returncode:
                 raise RuntimeError(merge_base.stderr.strip() or 'failed to find merge base')
             from_sha = merge_base.stdout.strip()
-        names = run_git(repo, ['diff', '--name-only', '-z', from_sha, snapshot_sha], timeout=60)
+        names = run_git(
+            repo,
+            [*_SAFE_GIT_FLAGS, '-c', 'core.quotepath=false', 'diff', '--name-only', '-z', from_sha, snapshot_sha, '--'],
+            timeout=60,
+        )
         patch = run_git(
             repo,
-            ['-c', 'core.quotepath=false', 'diff', '--binary', '--find-renames', from_sha, snapshot_sha],
+            [*_SAFE_GIT_FLAGS, '-c', 'core.quotepath=false', 'diff', '--binary', '--find-renames', '--no-ext-diff', '--no-textconv', from_sha, snapshot_sha, '--'],
             timeout=120,
         )
         if names.returncode or patch.returncode:
@@ -226,14 +275,12 @@ def capture_local_snapshot(
         changed = sorted({p for p in names.stdout.split('\0') if p})
         return head_sha, snapshot_sha, base_branch, changed, patch.stdout
     finally:
-        try:
-            os.unlink(index_path)
-        except FileNotFoundError:
-            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def get_commit_messages(repo_path: str, base: str) -> list[str]:
-    result = run_git(repo_path, ['log', '--oneline', f'{base}..HEAD'], timeout=10)
+    safe_base = _validate_git_ref(base, label='base revision')
+    result = run_git(repo_path, [*_SAFE_GIT_FLAGS, 'log', '--oneline', f'{safe_base}..HEAD', '--'], timeout=10)
     if result.returncode != 0:
         return []
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
@@ -249,9 +296,14 @@ def build_local_review_source(
     include_paths: list[str] | None = None,
     exclude_paths: list[str] | None = None,
 ) -> LocalReviewSource:
-    inside_repo = run_git(repo_path, ['rev-parse', '--is-inside-work-tree'], timeout=10)
+    if not repo_path or '\x00' in repo_path or not Path(repo_path).is_dir():
+        raise ValueError(f'repo_path is not a git repository: {repo_path}')
+    inside_repo = run_git(repo_path, [*_SAFE_GIT_FLAGS, 'rev-parse', '--is-inside-work-tree'], timeout=10)
     if inside_repo.returncode != 0 or inside_repo.stdout.strip() != 'true':
         raise ValueError(f'repo_path is not a git repository: {repo_path}')
+    head_check = run_git(repo_path, [*_SAFE_GIT_FLAGS, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], timeout=10)
+    if head_check.returncode != 0 or not head_check.stdout.strip():
+        raise ValueError('repository has no commits yet (unborn HEAD)')
 
     base_branch = resolve_base_branch(repo_path, base)
     head_sha, snapshot_sha, base_branch, changed_files, diff_text = capture_local_snapshot(
