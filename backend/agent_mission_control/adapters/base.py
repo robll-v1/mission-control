@@ -243,6 +243,14 @@ class RunnerAdapter(ABC):
     executable: str = ''
     #: Whether this adapter forwards a reasoning effort level to its CLI.
     supports_reasoning: bool = False
+    #: Honest isolation tier advertised by this adapter (e.g.
+    #: ``sandbox_read_only``, ``readonly_isolated_config``, ``no_subprocess``,
+    #: ``deny_tools_only``, ``project_config_disabled``, ``unisolated``).
+    isolation_profile: str = 'unisolated'
+    #: Whether this adapter enforces strict read-only and project-config
+    #: isolation safe for untrusted remote pull requests by default.
+    #: Defaults to ``False`` (fail-closed).
+    supports_untrusted_pr: bool = False
     #: Default timeout budgets for non-LLM doctor probes and preflight probes.
     doctor_timeout_sec: int = 15
     probe_timeout_sec: int = 30
@@ -250,6 +258,10 @@ class RunnerAdapter(ABC):
     @abstractmethod
     def make_command(self, *, task: Task, prompt: str) -> list[str]:
         raise NotImplementedError
+
+    def extra_env(self, *, task: Task | None = None) -> dict[str, str]:
+        """Adapter-specific environment variables injected into the review subprocess."""
+        return {}
 
     @classmethod
     def executable_name(cls) -> str:

@@ -18,7 +18,14 @@ from typing import Any
 from uuid import uuid4
 
 from agent_mission_control.adapters.base import RunnerAdapter, resolve_executable
-from agent_mission_control.core.config import UNSET, SettingsResolver, _UnsetType, load_repo_config, resolve_backend_config
+from agent_mission_control.core.config import (
+    UNSET,
+    SettingsResolver,
+    _UnsetType,
+    ensure_pr_backend_safe,
+    load_repo_config,
+    resolve_backend_config,
+)
 from agent_mission_control.core.context_compiler import (
     DEFAULT_REVIEW_LANGUAGE,
     ContextCompiler,
@@ -37,7 +44,7 @@ from agent_mission_control.core.proc import (
     terminate_process_tree,
     wait_for_process_exit,
 )
-from agent_mission_control.core.command_guard import prepare_static_review_env
+from agent_mission_control.core.command_guard import prepare_static_review_env, scrub_subprocess_env
 from agent_mission_control.core.worktree import WorktreeManager
 from agent_mission_control.services.artifact_store import ArtifactStore
 from agent_mission_control.services.local_review_service import capture_local_snapshot, detect_dirty_submodules
@@ -102,6 +109,8 @@ class ActiveProcess:
     phase: str = 'preflight'
     # Signalled alongside cancel_requested so probe/stream waits wake immediately.
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    # Per-round untrusted-PR backend override (None = fall back to service/env/global).
+    allow_unsafe_pr_backend: bool | None = None
 
 
 class ExecutionService:
@@ -118,6 +127,7 @@ class ExecutionService:
         default_backend: str | None = None,
         default_model: str | None = None,
         default_reasoning: str | None = None,
+        allow_unsafe_pr_backend: bool | None = None,
     ):
         self.db = db
         self.mission = mission
@@ -129,6 +139,7 @@ class ExecutionService:
         self._default_backend = default_backend
         self._default_model = default_model
         self._default_reasoning = default_reasoning
+        self.allow_unsafe_pr_backend = allow_unsafe_pr_backend
         self._lock = threading.Lock()
         self._active: dict[str, ActiveProcess] = {}
         self._busy_ops: dict[str, str] = {}
@@ -231,6 +242,7 @@ class ExecutionService:
         model: str | None | _UnsetType = UNSET,
         reasoning: str | None | _UnsetType = UNSET,
         review_focus: str | None = None,
+        allow_unsafe_pr_backend: bool | None = None,
     ) -> Run:
         if not isinstance(language, _UnsetType) and language is not None:
             normalize_review_language(language)
@@ -263,6 +275,11 @@ class ExecutionService:
                 f'backend adapter not found: {settings.agent}. '
                 f'Available: {", ".join(sorted(self.adapters)) or "(none)"}'
             )
+        eff_allow_unsafe = (
+            allow_unsafe_pr_backend
+            if allow_unsafe_pr_backend is not None
+            else self.allow_unsafe_pr_backend
+        )
         with self._lock:
             if task_id in self._active or task_id in self._busy_ops:
                 raise RuntimeError('a review round or exclusive operation is already in progress for this task')
@@ -270,7 +287,13 @@ class ExecutionService:
             # below used to happen before registration, so two concurrent
             # starts could both pass the check and launch rounds into the
             # same worktree.
-            placeholder = ActiveProcess(task_id=task_id, run_id=None, process=None, worker=None)
+            placeholder = ActiveProcess(
+                task_id=task_id,
+                run_id=None,
+                process=None,
+                worker=None,
+                allow_unsafe_pr_backend=eff_allow_unsafe,
+            )
             self._active[task_id] = placeholder
         try:
             lease_acquired = self.db.acquire_task_lease(task_id, self._lease_owner_id, 'review')
@@ -298,7 +321,13 @@ class ExecutionService:
             raise KeyError(f'task not found: {task_id}')
         task = latest_task
         try:
-            return self._launch_round(task, prompt, review_note, settings, placeholder)
+            return self._launch_round(
+                task,
+                prompt,
+                review_note,
+                settings,
+                placeholder,
+            )
         except BaseException as exc:
             try:
                 # Settle the task while the slot is still held: once it is
@@ -377,6 +406,11 @@ class ExecutionService:
         language = effective_settings.language
 
         self._preflight_check(task, adapter=adapter)
+        ensure_pr_backend_safe(
+            task,
+            adapter,
+            allow_unsafe_pr_backend=placeholder.allow_unsafe_pr_backend,
+        )
 
         task = self._advance(placeholder, stage='prepare_review', phase='prepare')
         task = self._refresh_pull_request_snapshot(task)
@@ -674,11 +708,15 @@ class ExecutionService:
 
             # An abort accepted during the handoff found no process to kill;
             # it is honoured here, before any agent exists.
+            slot_allow_unsafe = self.allow_unsafe_pr_backend
             with self._lock:
                 slot = self._active.get(task.id)
                 if slot is not None:
                     self._raise_if_cancelled(slot)
+                    if slot.allow_unsafe_pr_backend is not None:
+                        slot_allow_unsafe = slot.allow_unsafe_pr_backend
             adapter = adapter or self.adapters[run.backend]
+            ensure_pr_backend_safe(task, adapter, allow_unsafe_pr_backend=slot_allow_unsafe)
             cmd = adapter.make_command(task=task, prompt=prompt)
             llm_started_at = time.perf_counter()
             agent_event_count = 0
@@ -705,6 +743,8 @@ class ExecutionService:
                 kind='review.round_started',
                 payload=round_started_payload,
             )
+            extra_env_fn = getattr(adapter, 'extra_env', None)
+            adapter_extra_env = extra_env_fn(task=task) if callable(extra_env_fn) else None
             proc = spawn_managed_process(
                 cmd,
                 cwd=task.worktree_path or task.repo_path,
@@ -719,7 +759,11 @@ class ExecutionService:
                 encoding='utf-8',
                 errors='replace',
                 bufsize=1,
-                env=prepare_static_review_env(self.worktrees.runtime_root),
+                env=prepare_static_review_env(
+                    self.worktrees.runtime_root,
+                    backend=getattr(adapter, 'name', run.backend),
+                    extra_env=adapter_extra_env,
+                ),
             )
             with self._lock:
                 slot = self._active.get(task.id)
@@ -978,6 +1022,7 @@ class ExecutionService:
         # 150s, not 60s: the first call after a backend's background service
         # cold-starts (observed with opencode) can exceed 60s.
         probe_timeout_sec: int = 150,
+        allow_unsafe_pr_backend: bool | None = None,
     ) -> None:
         adapter = adapter or self.adapters.get(task.backend)
         if adapter is None:
@@ -985,6 +1030,19 @@ class ExecutionService:
                 f'backend adapter not configured: {task.backend}. '
                 f'Available: {", ".join(sorted(self.adapters)) or "(none)"}'
             )
+        # The reserved slot (if this call is part of start_task) carries the
+        # cancellation flag, per-round override, and receives the probe process.
+        # Standalone calls (tests, manual probes) simply run uncancellable.
+        with self._lock:
+            active = self._active.get(task.id)
+
+        if allow_unsafe_pr_backend is not None:
+            eff_allow_unsafe = allow_unsafe_pr_backend
+        elif active is not None and active.allow_unsafe_pr_backend is not None:
+            eff_allow_unsafe = active.allow_unsafe_pr_backend
+        else:
+            eff_allow_unsafe = self.allow_unsafe_pr_backend
+        ensure_pr_backend_safe(task, adapter, allow_unsafe_pr_backend=eff_allow_unsafe)
 
         backend_name = adapter.name
         # The backend key and the program name differ for most adapters
@@ -1000,12 +1058,6 @@ class ExecutionService:
                 f'Install it before starting a review.'
             )
 
-        # The reserved slot (if this call is part of start_task) carries the
-        # cancellation flag and receives the probe process. Standalone calls
-        # (tests, manual probes) simply run uncancellable.
-        with self._lock:
-            active = self._active.get(task.id)
-
         probe = adapter.probe_command()
         if probe is not None:
             if active is not None:
@@ -1014,6 +1066,8 @@ class ExecutionService:
                 # Managed spawn (not subprocess.run) so the probe is visible in
                 # the active slot, bound to its own process group / Windows Job
                 # Object before executing, and cleanly cancellable.
+                extra_env_fn = getattr(adapter, 'extra_env', None)
+                probe_extra_env = extra_env_fn(task=task) if callable(extra_env_fn) else None
                 probe_proc = spawn_managed_process(
                     probe,
                     stdin=subprocess.DEVNULL,
@@ -1023,6 +1077,10 @@ class ExecutionService:
                     encoding='utf-8',
                     errors='replace',
                     cwd=task.repo_path,
+                    env=scrub_subprocess_env(
+                        backend=backend_name,
+                        extra_env=probe_extra_env,
+                    ),
                 )
             except FileNotFoundError:
                 raise PreflightError(f'{executable} executable not found.')

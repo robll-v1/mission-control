@@ -314,6 +314,9 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
                 hints=hints,
             )
 
+    allow_unsafe_flag = bool(getattr(args, 'allow_unsafe_pr_backend', False))
+    allow_unsafe_override: bool | None = True if allow_unsafe_flag else None
+
     # ── Run review ────────────────────────────────────────────────────
     root = common._root_dir()
     if not common._is_packaged_mode(root):
@@ -347,6 +350,11 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
 
     try:
         engine = ReviewEngine(language='en', backend=backend_name, model=model, reasoning=reasoning)
+        if allow_unsafe_flag and getattr(engine, '_execution', None) is not None:
+            try:
+                engine._execution.allow_unsafe_pr_backend = True
+            except AttributeError:
+                pass
         if not is_jury:
             if engine.model:
                 common._eprint(f'   Model: {engine.model}')
@@ -383,6 +391,7 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
                 adapter_factory=lambda name, *, model=None, variant=None, reasoning=None: get_adapter(
                     name, model=model, variant=variant, reasoning=reasoning,
                 ),
+                allow_unsafe_pr_backend=allow_unsafe_override,
             )
             common._eprint('Running same-snapshot Blind Dual-Review Jury...')
             jury_res = jury_svc.run_jury_sync(
@@ -390,6 +399,7 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
                 backends=jury_backends,
                 falsify_disagreements=falsify,
                 timeout_sec=timeout,
+                allow_unsafe_pr_backend=allow_unsafe_override,
             )
             jury_res['excluded_files'] = list(getattr(engine, '_last_excluded_files', []))
             jury_policy = evaluate_policy(
@@ -481,6 +491,18 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
         common._eprint(f'\n{common._SYM_FAIL} Review interrupted.')
         sys.exit(130)
     except Exception as exc:
+        from agent_mission_control.core.config import UnsafePRBackendError
+
+        if isinstance(exc, UnsafePRBackendError):
+            common._review_error(
+                str(exc),
+                code='unsafe_pr_backend',
+                output_format=output_format,
+                hints=[
+                    'Use a PR-safe backend (--backend codex, --backend claude-code, or direct-api),',
+                    'or pass --allow-unsafe-pr-backend / set AMC_ALLOW_UNSAFE_PR_BACKEND=1 to override.',
+                ],
+            )
         if os.environ.get('AMC_DEBUG'):
             import traceback
             traceback.print_exc()
@@ -517,11 +539,13 @@ def _cmd_review_impl(args: argparse.Namespace) -> None:
                 adapter_factory=lambda name, *, model=None, variant=None, reasoning=None: get_adapter(
                     name, model=model, variant=variant, reasoning=reasoning,
                 ),
+                allow_unsafe_pr_backend=allow_unsafe_override,
             )
             verification_result = verifier.run_verification_sync(
                 report.task_id,
                 backend=verify_with,
                 timeout_sec=timeout,
+                allow_unsafe_pr_backend=allow_unsafe_override,
             )
         except Exception as exc:
             verification_result = {

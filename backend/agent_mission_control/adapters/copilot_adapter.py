@@ -25,6 +25,8 @@ class CopilotAdapter(RunnerAdapter):
     name = 'copilot'
     executable = 'gh'
     supports_reasoning = False
+    isolation_profile = 'deny_tools_only'
+    supports_untrusted_pr = False
     doctor_timeout_sec = 15
     probe_timeout_sec = 30
 
@@ -51,7 +53,8 @@ class CopilotAdapter(RunnerAdapter):
             resolve_executable('gh'), 'copilot', '--',
             '-p', prompt,
             '--output-format', 'json',
-            '--allow-all-tools',
+            '--deny-tool=shell',
+            '--deny-tool=write',
             '--add-dir', work_dir,
         ]
         if self.model:

@@ -3,10 +3,13 @@ from __future__ import annotations
 import os
 import re
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
+from agent_mission_control.core.reviewer_selection import normalize_agent_name
 
-BLOCKED_MARKER = 'PR Review Control policy blocked command during static review.'
+
+BLOCKED_MARKER = 'Mission Control policy blocked command during static review.'
 BLOCKED_COMMANDS = (
     'go',
     'make',
@@ -37,7 +40,7 @@ BLOCKED_COMMANDS = (
 # Kept exported for backward compatibility; runtime inspection uses the
 # shell-aware parser in `forbidden_command_reason`.
 BLOCKED_PATTERN = re.compile(
-    r'(^|\s)(go\s+(test|run|build|install)\b|make\b|docker\b|docker-compose\b|podman\b|npm\b|pnpm\b|yarn\b|npx\b|pytest\b|python3?\b|pip3?\b|uvx?\b|uvicorn\b|cargo\b|mvn\b|gradle\b|java\b|gh\b|curl\b|wget\b|nohup\b|\.\/mo-service\b)',
+    r'(^|\s)(go\s+(test|run|build|install)\b|make\b|docker\b|docker-compose\b|podman\b|npm\b|pnpm\b|yarn\b|npx\b|pytest\b|python3?\b|pip3?\b|uvx?\b|uvicorn\b|cargo\b|mvn\b|gradle\b|java\b|gh\b|curl\b|wget\b|nohup\b)',
     re.IGNORECASE,
 )
 
@@ -76,7 +79,6 @@ _ALWAYS_BLOCKED_EXES = frozenset({
     'curl',
     'wget',
     'nohup',
-    'mo-service',
     'pipx',
     'poetry',
     'pipenv',
@@ -123,18 +125,229 @@ _TIMEOUT_VALUE_FLAGS = frozenset({'-k', '--kill-after', '-s', '--signal'})
 _XARGS_VALUE_FLAGS = frozenset({'-a', '-d', '-e', '-i', '-l', '-n', '-p', '-s', '-j'})
 _STDBUF_VALUE_FLAGS = frozenset({'-i', '-o', '-e'})
 
+# ── Subprocess Environment Hardening ─────────────────────────────────────────
+# Dynamic-linker, runtime, shell-startup, and git/ssh hook injection variables
+# that must never be inherited by untrusted review agent subprocesses.
+_INJECTION_ENV_EXACT = frozenset({
+    'LD_PRELOAD',
+    'LD_LIBRARY_PATH',
+    'LD_AUDIT',
+    'LD_DEBUG',
+    'DYLD_INSERT_LIBRARIES',
+    'DYLD_LIBRARY_PATH',
+    'DYLD_FRAMEWORK_PATH',
+    'DYLD_FALLBACK_LIBRARY_PATH',
+    'DYLD_FALLBACK_FRAMEWORK_PATH',
+    'NODE_OPTIONS',
+    'NODE_PATH',
+    'PYTHONSTARTUP',
+    'PYTHONPATH',
+    'PYTHONHOME',
+    'PERL5OPT',
+    'PERL5LIB',
+    'RUBYOPT',
+    'RUBYLIB',
+    'JAVA_TOOL_OPTIONS',
+    '_JAVA_OPTIONS',
+    'MAVEN_OPTS',
+    'GRADLE_OPTS',
+    'BASH_ENV',
+    'ENV',
+    'ZDOTDIR',
+    'PROMPT_COMMAND',
+    'CDPATH',
+    'FPATH',
+    'IFS',
+    'GLOBIGNORE',
+    'GIT_SSH_COMMAND',
+    'GIT_SSH',
+    'GIT_ASKPASS',
+    'SSH_ASKPASS',
+    'SSH_AUTH_SOCK',
+    'GIT_CONFIG_PARAMETERS',
+    'GIT_CONFIG_COUNT',
+    'GIT_CONFIG_GLOBAL',
+    'GIT_CONFIG_SYSTEM',
+    'GIT_EXEC_PATH',
+    'GIT_TEMPLATE_DIR',
+    'GIT_EXTERNAL_DIFF',
+    'GIT_PAGER',
+    'GIT_EDITOR',
+})
 
-def prepare_static_review_env(runtime_root: str, base_env: dict[str, str] | None = None) -> dict[str, str]:
-    """Prepend a directory of no-op shims so build/run commands fail fast.
+_INJECTION_ENV_PREFIXES = (
+    'GIT_CONFIG_KEY_',
+    'GIT_CONFIG_VALUE_',
+)
 
-    This is a guard-rail, not a sandbox: anything invoking an absolute path
-    (``/usr/bin/python``, ``C:\\Python\\python.exe``) bypasses PATH entirely.
+# Host cloud, package-registry, database, and SaaS credentials unrelated to
+# static code review. Always stripped when `scrub_secrets=True`.
+_SENSITIVE_ENV_EXACT = frozenset({
+    'GOOGLE_APPLICATION_CREDENTIALS',
+    'NPM_TOKEN',
+    'NODE_AUTH_TOKEN',
+    'YARN_NPM_AUTH_TOKEN',
+    'NPM_CONFIG__AUTHTOKEN',
+    'PYPI_API_TOKEN',
+    'TWINE_PASSWORD',
+    'TWINE_USERNAME',
+    'UV_PUBLISH_TOKEN',
+    'CARGO_REGISTRY_TOKEN',
+    'NUGET_API_KEY',
+    'GEM_HOST_API_KEY',
+    'DATABASE_URL',
+    'POSTGRES_URL',
+    'POSTGRES_PASSWORD',
+    'PGPASSWORD',
+    'MYSQL_PWD',
+    'MONGODB_URI',
+    'MONGO_URI',
+    'REDIS_URL',
+    'REDIS_PASSWORD',
+    'AMQP_URL',
+    'RABBITMQ_URL',
+    'KUBECONFIG',
+    'DD_API_KEY',
+    'DD_APP_KEY',
+    'SENTRY_DSN',
+    'SENTRY_AUTH_TOKEN',
+    'GITLAB_TOKEN',
+    'GL_TOKEN',
+    'BITBUCKET_TOKEN',
+    'HF_TOKEN',
+    'HUGGING_FACE_HUB_TOKEN',
+    'AMC_API_KEY',
+    'AMC_ALLOW_UNSAFE_PR_BACKEND',
+    # Third-party LLM provider keys not belonging to a single CLI backend
+    'GEMINI_API_KEY',
+    'GOOGLE_API_KEY',
+    'OPENROUTER_API_KEY',
+    'DEEPSEEK_API_KEY',
+    'MISTRAL_API_KEY',
+    'COHERE_API_KEY',
+    'GROQ_API_KEY',
+    'TOGETHER_API_KEY',
+    'FIREWORKS_API_KEY',
+    'XAI_API_KEY',
+    'MOONSHOT_API_KEY',
+    'ZHIPU_API_KEY',
+    'DASHSCOPE_API_KEY',
+})
+
+_SENSITIVE_ENV_PREFIXES = (
+    'AWS_',
+    'AZURE_',
+    'GCP_',
+    'GCLOUD_',
+    'CLOUDSDK_',
+    'DOCKER_',
+    'KUBERNETES_',
+    'STRIPE_',
+    'SLACK_',
+    'TWILIO_',
+    'SENDGRID_',
+    'DATADOG_',
+    'VAULT_',
+    'HEROKU_',
+    'VERCEL_',
+    'NETLIFY_',
+    'CLOUDFLARE_',
+    'CF_API_',
+    'DIGITALOCEAN_',
+    'SUPABASE_',
+    'FIREBASE_',
+    'TWINE_',
+    'POETRY_PYPI_TOKEN_',
+    'CARGO_REGISTRIES_',
+)
+
+# Backend-scoped auth/config variable namespaces: only the active backend's
+# namespace is preserved; all sibling backends' credentials are scrubbed so a
+# compromised or prompt-injected review run cannot steal cross-provider tokens.
+_BACKEND_ENV_GROUPS: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {
+    'codex': (('CODEX_', 'OPENAI_'), frozenset()),
+    'claude-code': (('ANTHROPIC_', 'CLAUDE_'), frozenset()),
+    'opencode': (('OPENCODE_',), frozenset()),
+    'copilot': (('GH_', 'COPILOT_'), frozenset({'GITHUB_TOKEN', 'GITHUB_PAT'})),
+}
+
+
+def _should_strip_env_var(key: str, *, active_backend: str | None) -> bool:
+    upper = key.upper()
+    if upper in _INJECTION_ENV_EXACT or any(upper.startswith(prefix) for prefix in _INJECTION_ENV_PREFIXES):
+        return True
+    if upper in _SENSITIVE_ENV_EXACT or any(upper.startswith(prefix) for prefix in _SENSITIVE_ENV_PREFIXES):
+        return True
+    for group_backend, (prefixes, exact_names) in _BACKEND_ENV_GROUPS.items():
+        if upper in exact_names or any(upper.startswith(prefix) for prefix in prefixes):
+            return group_backend != active_backend
+    return False
+
+
+def scrub_subprocess_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    backend: str | None = None,
+    scrub_secrets: bool = True,
+    extra_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a sanitized subprocess environment with cross-provider secret isolation.
+
+    Strips unrelated host credentials (cloud, package registries, databases,
+    SaaS tokens, ``GITHUB_TOKEN``/``GH_TOKEN`` except for ``copilot``, and
+    cross-provider LLM keys) plus loader/shell/git injection variables while
+    preserving standard runtime variables (``PATH``, ``HOME``, ``USER``,
+    ``TMPDIR``/``TEMP``/``TMP``, ``LANG``/``LC_*``, ``TERM``, ``XDG_*``, proxy
+    and TLS CA settings) and the active backend's own auth/config variables.
+    """
+    source = os.environ if base_env is None else base_env
+    active_backend = normalize_agent_name(backend)
+    if scrub_secrets:
+        env = {
+            str(k): str(v)
+            for k, v in source.items()
+            if not _should_strip_env_var(str(k), active_backend=active_backend)
+        }
+    else:
+        env = {str(k): str(v) for k, v in source.items()}
+
+    if extra_env:
+        for raw_key, raw_val in extra_env.items():
+            key = str(raw_key)
+            val = str(raw_val)
+            if not key or '\x00' in key or '\x00' in val:
+                continue
+            if sys.platform == 'win32':
+                for existing in [k for k in env if k.upper() == key.upper() and k != key]:
+                    env.pop(existing, None)
+            env[key] = val
+    return env
+
+
+def prepare_static_review_env(
+    runtime_root: str | os.PathLike[str],
+    base_env: Mapping[str, str] | None = None,
+    *,
+    backend: str | None = None,
+    scrub_secrets: bool = True,
+    extra_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Scrub host secrets/injection vars and prepend no-op shims for static review.
+
+    This is a defense-in-depth guard-rail alongside CLI read-only sandboxing:
+    anything invoking an absolute path (``/usr/bin/python``, ``C:\\Python\\python.exe``)
+    bypasses PATH shims, so strict backend isolation remains primary.
 
     On Windows a bare extensionless file is never executable — command lookup
     only considers the suffixes in ``PATHEXT`` — so a ``.cmd`` shim is written
     alongside the POSIX one. Without it the policy silently does nothing there.
     """
-    env = dict(base_env or os.environ)
+    env = scrub_subprocess_env(
+        base_env,
+        backend=backend,
+        scrub_secrets=scrub_secrets,
+        extra_env=extra_env,
+    )
     bin_dir = Path(runtime_root)
     if not bin_dir.is_absolute():
         bin_dir = bin_dir.resolve()
@@ -161,7 +374,13 @@ def prepare_static_review_env(runtime_root: str, base_env: dict[str, str] | None
     legacy_node = bin_dir / 'node'
     if legacy_node.exists():
         legacy_node.unlink()
-    env['PATH'] = f'{bin_dir}{os.pathsep}{env.get("PATH", "")}'
+    existing_path = env.get('PATH')
+    if existing_path is None:
+        for alt_key in list(env.keys()):
+            if alt_key.upper() == 'PATH':
+                existing_path = env.pop(alt_key)
+                break
+    env['PATH'] = f'{bin_dir}{os.pathsep}{existing_path or ""}'
     env['AMC_STATIC_REVIEW'] = '1'
     return env
 

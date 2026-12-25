@@ -6,16 +6,23 @@ import stat
 import sys
 import tempfile
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 _MAX_CONFIG_BYTES = 1_048_576  # 1 MiB guard against special/oversized files
+_TRUTHY_ENV_VALUES = frozenset({'1', 'true', 'yes', 'on'})
+_FALSY_ENV_VALUES = frozenset({'0', 'false', 'no', 'off'})
 
 
 class ConfigError(RuntimeError):
     """A config file exists but cannot be parsed."""
+
+
+class UnsafePRBackendError(ValueError):
+    """Raised when an untrusted PR task targets a backend without PR isolation."""
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -42,6 +49,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     'execution': {
         'idle_timeout_sec': 180,
+        'allow_unsafe_pr_backend': False,
     },
     'worktree': {
         'auto_cleanup': True,
@@ -225,7 +233,8 @@ def load_repo_config(repo_path: str) -> dict[str, Any]:
     project_cfg = load_project_config(repo_path)
     if project_cfg:
         # Repository config is untrusted. It may select a model, but must
-        # never control or erase the Direct API destination or credentials.
+        # never control or erase the Direct API destination/credentials or
+        # weaken untrusted-PR backend isolation policy.
         backend = project_cfg.get('backend')
         if 'backend' in project_cfg and not isinstance(backend, dict):
             project_cfg = copy.deepcopy(project_cfg)
@@ -240,9 +249,68 @@ def load_repo_config(repo_path: str) -> dict[str, Any]:
                 }
             else:
                 project_cfg['backend'].pop('direct_api', None)
+        execution_cfg = project_cfg.get('execution')
+        if 'execution' in project_cfg and not isinstance(execution_cfg, dict):
+            project_cfg = copy.deepcopy(project_cfg)
+            project_cfg.pop('execution', None)
+        elif isinstance(execution_cfg, dict) and 'allow_unsafe_pr_backend' in execution_cfg:
+            project_cfg = copy.deepcopy(project_cfg)
+            project_cfg['execution'].pop('allow_unsafe_pr_backend', None)
         merged = _deep_merge(merged, _without_unset_backend_values(project_cfg))
 
     return merged
+
+
+def is_unsafe_pr_backend_allowed(
+    *,
+    allow_unsafe_pr_backend: bool | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True only when explicitly opted in via arg, trusted env, or global config.
+
+    Repository-level ``.amc.yaml`` is untrusted and can NEVER enable this override.
+    """
+    if allow_unsafe_pr_backend is not None:
+        return bool(allow_unsafe_pr_backend)
+    env_map = os.environ if env is None else env
+    raw_env = str(env_map.get('AMC_ALLOW_UNSAFE_PR_BACKEND', '') or '').strip().lower()
+    if raw_env in _TRUTHY_ENV_VALUES:
+        return True
+    if raw_env in _FALSY_ENV_VALUES:
+        return False
+    global_cfg = load_global_config()
+    exec_cfg = global_cfg.get('execution', {}) if isinstance(global_cfg, dict) else {}
+    if isinstance(exec_cfg, dict) and exec_cfg.get('allow_unsafe_pr_backend') is True:
+        return True
+    return False
+
+
+def ensure_pr_backend_safe(
+    task: Any,
+    adapter: Any,
+    *,
+    allow_unsafe_pr_backend: bool | None = None,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Refuse untrusted ``pull_request`` execution on backends lacking PR isolation."""
+    source_type = str(getattr(task, 'source_type', '') or '').strip().lower()
+    if source_type != 'pull_request':
+        return
+    if bool(getattr(adapter, 'supports_untrusted_pr', False)):
+        return
+    if is_unsafe_pr_backend_allowed(allow_unsafe_pr_backend=allow_unsafe_pr_backend, env=env):
+        return
+    backend_name = str(getattr(adapter, 'name', None) or getattr(task, 'backend', None) or 'unknown')
+    isolation_profile = str(getattr(adapter, 'isolation_profile', 'unisolated') or 'unisolated')
+    raise UnsafePRBackendError(
+        f'Refusing to review untrusted pull_request on backend "{backend_name}" '
+        f'(isolation_profile={isolation_profile!r}, supports_untrusted_pr=False): '
+        f'this backend cannot guarantee strict read-only and project-config isolation '
+        f'against untrusted repository content. Use a PR-safe backend ("codex", '
+        f'"claude-code", or "direct-api"), or explicitly opt in with '
+        f'--allow-unsafe-pr-backend / allow_unsafe_pr_backend=True / '
+        f'AMC_ALLOW_UNSAFE_PR_BACKEND=1.'
+    )
 
 
 def _clean_opt(value: Any) -> str | None:

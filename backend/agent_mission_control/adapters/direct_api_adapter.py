@@ -603,6 +603,10 @@ class _ChatStreamCollector:
 class DirectAPIAdapter:
     """Calls LLM API directly via HTTP. Supports Responses API and Chat Completions."""
 
+    name = 'direct_api'
+    isolation_profile = 'no_subprocess'
+    supports_untrusted_pr = True
+
     def __init__(self, config: DirectAPIConfig):
         self.config = config
 

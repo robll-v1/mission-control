@@ -26,9 +26,16 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 from uuid import uuid4
 
+from agent_mission_control.adapters import get_adapter as _get_registered_adapter
 from agent_mission_control.adapters.base import RunnerAdapter
 from agent_mission_control.core.backend_detector import BackendDetector
-from agent_mission_control.core.config import UNSET, SettingsResolver
+from agent_mission_control.core.config import (
+    UNSET,
+    SettingsResolver,
+    UnsafePRBackendError,
+    ensure_pr_backend_safe,
+    is_unsafe_pr_backend_allowed,
+)
 from agent_mission_control.core.context_compiler import ContextCompiler, normalize_review_language
 from agent_mission_control.core.db import Database
 from agent_mission_control.core.finding_matcher import (
@@ -92,6 +99,7 @@ class _ActiveJury:
     task_id: str
     jurors: tuple[str, str]
     falsify_disagreements: bool
+    allow_unsafe_pr_backend: bool | None = None
     started_at: float = field(default_factory=time.time)
     processes: list[subprocess.Popen[str]] = field(default_factory=list)
     cancel_requested: bool = False
@@ -176,6 +184,7 @@ class BlindJuryService:
         execution=None,
         adapter_factory: Callable[..., RunnerAdapter] | None = None,
         detect_all_fn: Callable[[], list[Any]] | None = None,
+        allow_unsafe_pr_backend: bool | None = None,
     ):
         self.db = db
         self.mission = mission
@@ -186,6 +195,7 @@ class BlindJuryService:
         self.execution = execution
         self.adapter_factory = adapter_factory
         self._detect_all = detect_all_fn or BackendDetector.detect_all
+        self.allow_unsafe_pr_backend = allow_unsafe_pr_backend
 
         self._lock = threading.Lock()
         self._active: dict[str, _ActiveJury] = {}
@@ -209,7 +219,36 @@ class BlindJuryService:
             kwargs['_resolved'] = True
         return self.adapter_factory(settings.agent, **kwargs)
 
-    def _resolve_jurors(self, requested: list[str] | None) -> tuple[str, str]:
+    def _effective_allow_unsafe(self, override: bool | None) -> bool | None:
+        if override is not None:
+            return bool(override)
+        if self.allow_unsafe_pr_backend is not None:
+            return bool(self.allow_unsafe_pr_backend)
+        if self.execution is not None:
+            exec_flag = getattr(self.execution, 'allow_unsafe_pr_backend', None)
+            if exec_flag is not None:
+                return bool(exec_flag)
+        return None
+
+    def _inspect_adapter_for_safety(self, backend_name: str, repo_path: str) -> RunnerAdapter | None:
+        existing = self.adapters.get(backend_name)
+        if existing is not None:
+            return existing
+        if self.adapter_factory is not None:
+            settings = SettingsResolver.resolve(repo_path, round_agent=backend_name)
+            return self._build_adapter(settings)
+        try:
+            return _get_registered_adapter(backend_name)
+        except KeyError:
+            return None
+
+    def _resolve_jurors(
+        self,
+        requested: list[str] | None,
+        *,
+        task: Task | None = None,
+        allow_unsafe_pr_backend: bool | None = None,
+    ) -> tuple[str, str]:
         if requested:
             cleaned: list[str] = []
             for raw in requested:
@@ -232,6 +271,27 @@ class BlindJuryService:
                 installed.append(norm)
         rank = {name: idx for idx, name in enumerate(REVIEWER_PRIORITY)}
         installed.sort(key=lambda name: (rank.get(name, len(REVIEWER_PRIORITY)), name))
+        if (
+            task is not None
+            and task.source_type == 'pull_request'
+            and not is_unsafe_pr_backend_allowed(allow_unsafe_pr_backend=allow_unsafe_pr_backend)
+        ):
+            pr_safe = [
+                name for name in installed
+                if bool(getattr(self._inspect_adapter_for_safety(name, task.repo_path), 'supports_untrusted_pr', False))
+            ]
+            if len(pr_safe) < 2:
+                unsafe_detected = [name for name in installed if name not in pr_safe]
+                raise UnsafePRBackendError(
+                    f'Refusing untrusted pull_request blind jury: at least 2 PR-safe backends '
+                    f'("codex", "claude-code") are required, found {len(pr_safe)} '
+                    f'({", ".join(pr_safe) or "none"}; excluded unsafe backends: '
+                    f'{", ".join(unsafe_detected) or "none"}). Use a PR-safe backend ("codex", '
+                    f'"claude-code", or "direct-api"), or explicitly opt in with '
+                    f'--allow-unsafe-pr-backend / allow_unsafe_pr_backend=True / '
+                    f'AMC_ALLOW_UNSAFE_PR_BACKEND=1.'
+                )
+            return pr_safe[0], pr_safe[1]
         if len(installed) < 2:
             raise RuntimeError(
                 f'Blind jury requires at least 2 installed local agent CLIs '
@@ -249,6 +309,7 @@ class BlindJuryService:
         language: str = 'en',
         timeout_sec: float = 180.0,
         parallel: bool = True,
+        allow_unsafe_pr_backend: bool | None = None,
     ) -> dict[str, Any]:
         """Validate 2 distinct jurors, reserve the task slot, and launch Blind Jury."""
         clean_lang = normalize_review_language(language)
@@ -256,10 +317,24 @@ class BlindJuryService:
         if task is None:
             raise KeyError(f'task not found: {task_id}')
 
-        juror_a, juror_b = self._resolve_jurors(backends)
+        eff_allow_unsafe = self._effective_allow_unsafe(allow_unsafe_pr_backend)
+        juror_a, juror_b = self._resolve_jurors(
+            backends,
+            task=task,
+            allow_unsafe_pr_backend=eff_allow_unsafe,
+        )
         for j in (juror_a, juror_b):
             if j not in self.adapters and self.adapter_factory is None:
                 raise RuntimeError(f'juror backend adapter not found: {j}')
+            if task.source_type == 'pull_request':
+                adapter_for_check = self._inspect_adapter_for_safety(j, task.repo_path)
+                if adapter_for_check is None:
+                    raise RuntimeError(f'juror backend adapter not found: {j}')
+                ensure_pr_backend_safe(
+                    task,
+                    adapter_for_check,
+                    allow_unsafe_pr_backend=eff_allow_unsafe,
+                )
 
         reserved = False
         if self.execution is not None and hasattr(self.execution, 'try_reserve_task'):
@@ -273,6 +348,7 @@ class BlindJuryService:
             task_id=task_id,
             jurors=(juror_a, juror_b),
             falsify_disagreements=bool(falsify_disagreements),
+            allow_unsafe_pr_backend=eff_allow_unsafe,
         )
         with self._lock:
             self._active[task_id] = active
@@ -335,6 +411,7 @@ class BlindJuryService:
         language: str = 'en',
         timeout_sec: float = 180.0,
         parallel: bool = True,
+        allow_unsafe_pr_backend: bool | None = None,
     ) -> dict[str, Any]:
         started = self.start_jury(
             task_id,
@@ -343,6 +420,7 @@ class BlindJuryService:
             language=language,
             timeout_sec=timeout_sec,
             parallel=parallel,
+            allow_unsafe_pr_backend=allow_unsafe_pr_backend,
         )
         with self._lock:
             active = self._active.get(task_id)
@@ -477,11 +555,20 @@ class BlindJuryService:
         # Bind BOTH worktree_path and repo_path to the isolated ephemeral worktree so
         # adapter flags (Codex --cd, Claude/Copilot --add-dir) never point back to the
         # user's live working directory.
+        ensure_pr_backend_safe(
+            task,
+            adapter,
+            allow_unsafe_pr_backend=active.allow_unsafe_pr_backend,
+        )
         isolated_task = task.model_copy(update={'worktree_path': cwd, 'repo_path': cwd})
         cmd = adapter.make_command(task=isolated_task, prompt=prompt_text)
+        extra_env_fn = getattr(adapter, 'extra_env', None)
+        adapter_extra_env = extra_env_fn(task=isolated_task) if callable(extra_env_fn) else None
         env = prepare_static_review_env(
             self.artifacts.task_dir(task.id) / 'policy-bin',
             base_env=None,
+            backend=getattr(adapter, 'name', None),
+            extra_env=adapter_extra_env,
         )
 
         text_parts: list[str] = []
