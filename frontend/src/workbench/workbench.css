@@ -131,6 +131,8 @@ pre {
 .wb-btn-ghost:hover:not(:disabled) { background: rgba(29, 29, 27, 0.05); color: var(--wb-t1); }
 .wb-btn-danger { background: var(--wb-crit-bg); color: var(--wb-crit); border-color: rgba(161, 43, 34, 0.28); }
 .wb-btn-danger:hover:not(:disabled) { background: #F8DCD8; }
+.wb-btn-copied { background: var(--wb-ok-bg); color: var(--wb-ok); border-color: rgba(34, 102, 62, 0.28); }
+.wb-btn-copied:hover:not(:disabled) { background: var(--wb-ok-bg); }
 
 .wb-icon-btn {
   display: inline-flex;
@@ -606,6 +608,74 @@ pre {
 /* Findings */
 .wb-findings-wrap { display: flex; flex-direction: column; gap: 10px; }
 .wb-findings-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.wb-findings-search-group { display: flex; align-items: center; gap: 6px; flex: 0 1 310px; min-width: 210px; }
+.wb-search-box {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--wb-border-strong);
+  background: var(--wb-surface);
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+.wb-search-box:focus-within {
+  border-color: var(--wb-ac);
+  box-shadow: 0 0 0 2px var(--wb-ac-bg);
+}
+.wb-search-icon { color: var(--wb-t3); flex-shrink: 0; }
+.wb-search-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 12px;
+  color: var(--wb-t1);
+  outline: none;
+}
+.wb-search-input::placeholder { color: var(--wb-t3); }
+.wb-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--wb-t3);
+  padding: 0;
+}
+.wb-search-clear:hover { background: var(--wb-bg); color: var(--wb-t1); }
+.wb-shortcut-trigger { flex-shrink: 0; }
+.wb-findings-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wb-findings-count-bar { display: inline-flex; align-items: center; gap: 8px; }
+.wb-count-chip {
+  font-size: 11px;
+  color: var(--wb-t2);
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--wb-surface);
+  border: 1px solid var(--wb-border);
+}
+.wb-sev-dot { width: 6px; height: 6px; border-radius: 99px; flex-shrink: 0; }
+.wb-sev-dot-critical { background: var(--wb-crit); }
+.wb-sev-dot-high { background: var(--wb-high); }
+.wb-sev-dot-medium { background: var(--wb-med); }
+.wb-sev-dot-low { background: var(--wb-low); }
+.wb-fpill-sev-critical.active { border-color: var(--wb-crit); background: var(--wb-crit-bg); color: var(--wb-crit); }
+.wb-fpill-sev-high.active { border-color: var(--wb-high); background: var(--wb-high-bg); color: var(--wb-high); }
+.wb-fpill-sev-medium.active { border-color: var(--wb-med); background: var(--wb-med-bg); color: var(--wb-med); }
+.wb-fpill-sev-low.active { border-color: var(--wb-low); background: var(--wb-low-bg); color: var(--wb-low); }
 .wb-likely-legend { margin: 0; }
 .wb-findings-list { display: flex; flex-direction: column; gap: 10px; }
 .wb-finding-card {
@@ -616,6 +686,11 @@ pre {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+.wb-finding-focused {
+  border-color: var(--wb-ac);
+  box-shadow: 0 0 0 2px var(--wb-ac-bg);
 }
 .wb-finding-compact {
   flex-direction: row;
@@ -799,6 +874,48 @@ pre {
   display: flex;
   flex-direction: column;
 }
+.wb-modal-sm { width: 440px; }
+.wb-modal-copy { margin: 0; color: var(--wb-t2); font-size: 13px; line-height: 1.55; }
+.wb-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--wb-border-strong);
+  background: var(--wb-bg);
+  color: var(--wb-t2);
+  font-family: var(--wb-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+}
+.wb-kbd-inline { min-width: 18px; height: 18px; font-size: 10px; }
+.wb-shortcut-title-row { display: inline-flex; align-items: center; gap: 8px; }
+.wb-shortcut-body { gap: 16px; }
+.wb-shortcut-group { display: flex; flex-direction: column; gap: 6px; }
+.wb-shortcut-list {
+  border: 1px solid var(--wb-border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--wb-sidebar);
+}
+.wb-shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--wb-border);
+  font-size: 12px;
+}
+.wb-shortcut-row:last-child { border-bottom: none; }
+.wb-shortcut-desc { color: var(--wb-t1); }
+.wb-shortcut-keys { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.wb-shortcut-key-item { display: inline-flex; align-items: center; gap: 4px; }
+.wb-shortcut-note { margin: 0; }
 .wb-modal-header {
   padding: 16px 20px;
   border-bottom: 1px solid var(--wb-border);
@@ -1090,6 +1207,7 @@ pre {
   .wb-kv-row,
   .wb-kv-row-3 { grid-template-columns: 1fr; gap: 4px; }
   .wb-finding-compact { flex-direction: column; align-items: flex-start; }
+  .wb-findings-search-group { flex: 1 1 100%; min-width: 0; }
   .wb-popover { position: fixed; left: 12px; right: 12px; top: auto; bottom: 12px; width: auto; }
 }
 

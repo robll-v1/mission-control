@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   buildFixPrompt,
   findingLocationText,
+  formatAmcignoreRule,
   independentReporters,
   isClosedFinding,
   isConsensusFinding,
@@ -11,15 +12,21 @@ import {
 } from '../findings'
 import { labelFor, type Messages } from '../i18n'
 import { api } from './api'
+import { CheckIcon, CopyIcon } from './Icons'
 import type { SnippetResponse } from './types'
 
 type Props = {
   taskId: string
   finding: TrackedFinding
   updating: boolean
+  expanded: boolean
+  focused: boolean
   t: Messages
+  onToggleExpand: () => void
+  onFocus: () => void
   onUpdateStatus: (findingId: string, action: FindingAction) => void
   onCopyPrompt: (prompt: string) => void
+  onCopySuppression: (rule: string) => Promise<boolean>
   onOpenInEditor: (path: string, line?: number | null) => void
 }
 
@@ -27,23 +34,43 @@ export function FindingCard({
   taskId,
   finding,
   updating,
+  expanded,
+  focused,
   t,
+  onToggleExpand,
+  onFocus,
   onUpdateStatus,
   onCopyPrompt,
+  onCopySuppression,
   onOpenInEditor,
 }: Props) {
   const snippetKey = `${taskId}:${finding.path ?? ''}:${finding.line ?? ''}`
   const [snippetState, setSnippetState] = useState<{ key: string; data: SnippetResponse } | null>(null)
-  const [expanded, setExpanded] = useState(!isClosedFinding(finding.status) && finding.status !== 'likely_fixed')
+  const [copiedIgnore, setCopiedIgnore] = useState(false)
+  const cardRef = useRef<HTMLDivElement | null>(null)
+  const copiedTimerRef = useRef<number | null>(null)
 
   const loc = findingLocationText(finding)
   const sevKey = (finding.severity || 'low').toLowerCase()
   const closed = isClosedFinding(finding.status)
-  const compact = !expanded && (finding.status === 'likely_fixed' || closed)
+  const compact = !expanded
   const snippet = snippetState?.key === snippetKey ? snippetState.data : null
   const reporters = independentReporters(finding)
   const consensus = isConsensusFinding(finding)
   const attestation = latestFalsification(finding)
+  const amcignoreRule = useMemo(() => formatAmcignoreRule(finding), [finding])
+
+  useEffect(() => {
+    if (focused && cardRef.current && typeof cardRef.current.scrollIntoView === 'function') {
+      cardRef.current.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+    }
+  }, [focused])
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current)
+    }
+  }, [])
 
   const attestationTone = (stance: string) => {
     if (stance === 'confirmed') return 'ok'
@@ -72,10 +99,21 @@ export function FindingCard({
     }
   }, [compact, snippetKey, taskId, finding.path, finding.line])
 
+  const handleCopyIgnore = async () => {
+    if (!amcignoreRule) return
+    const ok = await onCopySuppression(amcignoreRule)
+    if (!ok) return
+    setCopiedIgnore(true)
+    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current)
+    copiedTimerRef.current = window.setTimeout(() => {
+      setCopiedIgnore(false)
+      copiedTimerRef.current = null
+    }, 1800)
+  }
+
   const statusText = () => {
     const base = labelFor(t.findings.status, finding.status)
     if (finding.status === 'persistent') return `${base} · ${t.findings.roundSpan(finding.first_round, finding.last_round)}`
-    if (finding.status === 'likely_fixed') return `${base}`
     return base
   }
 
@@ -97,8 +135,28 @@ export function FindingCard({
 
   if (compact) {
     return (
-      <div className="wb-finding-card wb-finding-compact">
-        <div className="wb-finding-compact-left" onClick={() => setExpanded(true)} role="button" tabIndex={0} onKeyDown={(e) => e.key === 'Enter' && setExpanded(true)}>
+      <div
+        ref={cardRef}
+        data-finding-id={finding.id}
+        data-focused={focused ? 'true' : undefined}
+        className={`wb-finding-card wb-finding-compact ${focused ? 'wb-finding-focused' : ''}`}
+        onClick={(e) => {
+          if (!(e.target as HTMLElement).closest('button, a')) onFocus()
+        }}
+      >
+        <div
+          className="wb-finding-compact-left"
+          onClick={onToggleExpand}
+          role="button"
+          tabIndex={0}
+          aria-expanded={false}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              onToggleExpand()
+            }
+          }}
+        >
           <span className={`wb-sev-pill wb-sev-${sevKey}`}>
             {labelFor(t.severity, sevKey)}
           </span>
@@ -121,7 +179,7 @@ export function FindingCard({
             </span>
           )}
           <span className={`wb-status-pill wb-tone-${statusTone()}`}>{statusText()}</span>
-          {finding.status === 'likely_fixed' && (
+          {!closed && (
             <button
               type="button"
               className="wb-btn wb-btn-secondary wb-btn-sm"
@@ -147,7 +205,15 @@ export function FindingCard({
   }
 
   return (
-    <div className="wb-finding-card">
+    <div
+      ref={cardRef}
+      data-finding-id={finding.id}
+      data-focused={focused ? 'true' : undefined}
+      className={`wb-finding-card ${focused ? 'wb-finding-focused' : ''}`}
+      onClick={(e) => {
+        if (!(e.target as HTMLElement).closest('button, a')) onFocus()
+      }}
+    >
       <div className="wb-finding-head">
         <div className="wb-finding-title-group">
           <span className={`wb-sev-pill wb-sev-${sevKey}`}>
@@ -307,12 +373,21 @@ export function FindingCard({
               {t.findings.undo}
             </button>
           )}
+          {amcignoreRule && (
+            <button
+              type="button"
+              className={`wb-btn wb-btn-sm ${copiedIgnore ? 'wb-btn-copied' : 'wb-btn-ghost'}`}
+              title={t.findings.copyAmcignoreTitle}
+              onClick={() => void handleCopyIgnore()}
+            >
+              {copiedIgnore ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+              <span>{copiedIgnore ? t.findings.copiedAmcignore : t.findings.copyAmcignore}</span>
+            </button>
+          )}
         </div>
-        {(finding.status === 'likely_fixed' || closed) && (
-          <button type="button" className="wb-text-btn wb-xs" onClick={() => setExpanded(false)}>
-            Collapse
-          </button>
-        )}
+        <button type="button" className="wb-text-btn wb-xs" onClick={onToggleExpand}>
+          {t.findings.collapse}
+        </button>
       </div>
     </div>
   )

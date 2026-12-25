@@ -1,10 +1,18 @@
-import type { FindingAction, FindingCounts, FindingFilter, TrackedFinding } from '../findings'
+import type { RefObject } from 'react'
+import {
+  defaultFindingExpanded,
+  FINDING_SEVERITIES,
+  type FindingAction,
+  type FindingCounts,
+  type FindingFilter,
+  type SeverityCounts,
+  type TrackedFinding,
+} from '../findings'
 import { labelFor, type Messages } from '../i18n'
 import { FindingCard } from './FindingCard'
-import { FileDocIcon } from './Icons'
+import { CloseIcon, FileDocIcon, KeyboardIcon, SearchIcon } from './Icons'
 import type { ArtifactEntry, CheckRun, DiffResponse } from './types'
 
-const SEVERITY_ORDER = ['critical', 'high', 'medium', 'low'] as const
 const FINDING_FILTERS: FindingFilter[] = [
   'open',
   'all',
@@ -21,32 +29,58 @@ export function FindingsTab({
   trackedFindings,
   visibleFindings,
   findingCounts,
+  severityCounts,
   findingFilter,
   severityFilter,
+  searchQuery,
+  focusedFindingId,
+  expandedOverrides,
+  searchInputRef,
   hasLatestResult,
   updatingFindingIds,
   t,
   onChangeFindingFilter,
   onChangeSeverityFilter,
+  onChangeSearchQuery,
+  onClearFilters,
+  onFocusFirstFinding,
+  onFocusFinding,
+  onToggleFindingExpand,
   onUpdateFinding,
   onCopyPrompt,
+  onCopySuppression,
   onOpenInEditor,
+  onOpenShortcutHelp,
 }: {
   taskId: string
   trackedFindings: TrackedFinding[]
   visibleFindings: TrackedFinding[]
   findingCounts: FindingCounts
+  severityCounts: SeverityCounts
   findingFilter: FindingFilter
   severityFilter: string
+  searchQuery: string
+  focusedFindingId: string | null
+  expandedOverrides: Record<string, boolean>
+  searchInputRef: RefObject<HTMLInputElement | null>
   hasLatestResult: boolean
   updatingFindingIds: string[]
   t: Messages
   onChangeFindingFilter: (filter: FindingFilter) => void
   onChangeSeverityFilter: (severity: string) => void
+  onChangeSearchQuery: (query: string) => void
+  onClearFilters: () => void
+  onFocusFirstFinding: () => void
+  onFocusFinding: (findingId: string) => void
+  onToggleFindingExpand: (findingId: string) => void
   onUpdateFinding: (findingId: string, action: FindingAction) => void
   onCopyPrompt: (prompt: string) => void
+  onCopySuppression: (rule: string) => Promise<boolean>
   onOpenInEditor: (path: string, line?: number | null) => void
+  onOpenShortcutHelp: () => void
 }) {
+  const hasActiveFilters = Boolean(searchQuery.trim() || severityFilter)
+
   return (
     <div className="wb-findings-wrap">
       <div className="wb-findings-toolbar">
@@ -67,20 +101,104 @@ export function FindingsTab({
             )
           })}
         </div>
-        <select
-          aria-label={t.workbench.allSeverities}
-          className="wb-select wb-select-xs"
-          value={severityFilter}
-          onChange={(e) => onChangeSeverityFilter(e.target.value)}
-        >
-          <option value="">{t.workbench.allSeverities}</option>
-          {SEVERITY_ORDER.map((sev) => (
-            <option key={sev} value={sev}>
-              {labelFor(t.severity, sev)}
-            </option>
-          ))}
-        </select>
+
+        <div className="wb-findings-search-group">
+          <div className="wb-search-box">
+            <SearchIcon size={13} className="wb-search-icon" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              className="wb-search-input"
+              aria-label={t.findings.searchAriaLabel}
+              placeholder={t.findings.searchPlaceholder}
+              value={searchQuery}
+              onChange={(e) => onChangeSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.key === 'Process' || e.keyCode === 229) return
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  if (searchQuery) onChangeSearchQuery('')
+                  e.currentTarget.blur()
+                } else if (e.key === 'Enter') {
+                  e.preventDefault()
+                  e.currentTarget.blur()
+                  if (visibleFindings.length > 0) onFocusFirstFinding()
+                }
+              }}
+            />
+            {searchQuery ? (
+              <button
+                type="button"
+                className="wb-search-clear"
+                aria-label={t.findings.clearSearch}
+                onClick={() => {
+                  onChangeSearchQuery('')
+                  searchInputRef.current?.focus()
+                }}
+              >
+                <CloseIcon size={12} />
+              </button>
+            ) : (
+              <kbd className="wb-kbd wb-kbd-inline" aria-hidden="true">
+                /
+              </kbd>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="wb-icon-btn wb-shortcut-trigger"
+            title={t.workbench.shortcutsHint}
+            aria-label={t.workbench.shortcutsTitle}
+            onClick={onOpenShortcutHelp}
+          >
+            <KeyboardIcon size={14} />
+          </button>
+        </div>
       </div>
+
+      {trackedFindings.length > 0 && (
+        <div className="wb-findings-subbar">
+          <div className="wb-filter-pills">
+            <button
+              type="button"
+              className={`wb-fpill ${severityFilter === '' ? 'active' : ''}`}
+              onClick={() => onChangeSeverityFilter('')}
+            >
+              {t.workbench.allSeverities}
+            </button>
+            {FINDING_SEVERITIES.map((sev) => {
+              const count = severityCounts[sev]
+              const active = severityFilter === sev
+              if (count === 0 && !active) return null
+              return (
+                <button
+                  key={sev}
+                  type="button"
+                  className={`wb-fpill wb-fpill-sev-${sev} ${active ? 'active' : ''}`}
+                  onClick={() => onChangeSeverityFilter(active ? '' : sev)}
+                >
+                  <span className={`wb-sev-dot wb-sev-dot-${sev}`} />
+                  <span>{labelFor(t.severity, sev)}</span>
+                  <span className="wb-fpill-count">{count}</span>
+                </button>
+              )
+            })}
+          </div>
+
+          <div className="wb-findings-count-bar">
+            <span className="wb-count-chip wb-mono">
+              {t.findings.showingCount(visibleFindings.length, trackedFindings.length)}
+            </span>
+            {hasActiveFilters && (
+              <button type="button" className="wb-text-btn wb-xs" onClick={onClearFilters}>
+                {t.findings.clearFilters}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {findingCounts.likely_fixed > 0 && (
         <p className="wb-xs wb-t2 wb-likely-legend">{t.workbench.likelyFixedLegend}</p>
@@ -88,26 +206,45 @@ export function FindingsTab({
 
       {visibleFindings.length === 0 ? (
         <div className="wb-empty-panel">
-          {trackedFindings.length === 0
-            ? hasLatestResult
-              ? t.findings.noneThisRound
-              : t.findings.noResultYet
-            : t.findings.noneMatchingFilter}
+          <div>
+            {trackedFindings.length === 0
+              ? hasLatestResult
+                ? t.findings.noneThisRound
+                : t.findings.noResultYet
+              : t.findings.noneMatchingFilter}
+          </div>
+          {trackedFindings.length > 0 && (hasActiveFilters || findingFilter !== 'all') && (
+            <button
+              type="button"
+              className="wb-text-btn wb-mt-xs"
+              onClick={hasActiveFilters ? onClearFilters : () => onChangeFindingFilter('all')}
+            >
+              {hasActiveFilters ? t.findings.clearFilters : t.findings.showAll}
+            </button>
+          )}
         </div>
       ) : (
         <div className="wb-findings-list">
-          {visibleFindings.map((finding) => (
-            <FindingCard
-              key={finding.id}
-              taskId={taskId}
-              finding={finding}
-              updating={updatingFindingIds.includes(finding.id)}
-              t={t}
-              onUpdateStatus={onUpdateFinding}
-              onCopyPrompt={onCopyPrompt}
-              onOpenInEditor={onOpenInEditor}
-            />
-          ))}
+          {visibleFindings.map((finding) => {
+            const expanded = expandedOverrides[finding.id] ?? defaultFindingExpanded(finding.status)
+            return (
+              <FindingCard
+                key={finding.id}
+                taskId={taskId}
+                finding={finding}
+                updating={updatingFindingIds.includes(finding.id)}
+                expanded={expanded}
+                focused={focusedFindingId === finding.id}
+                t={t}
+                onToggleExpand={() => onToggleFindingExpand(finding.id)}
+                onFocus={() => onFocusFinding(finding.id)}
+                onUpdateStatus={onUpdateFinding}
+                onCopyPrompt={onCopyPrompt}
+                onCopySuppression={onCopySuppression}
+                onOpenInEditor={onOpenInEditor}
+              />
+            )
+          })}
         </div>
       )}
     </div>
