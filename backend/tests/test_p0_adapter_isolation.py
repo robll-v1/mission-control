@@ -203,6 +203,20 @@ def _poisoned_host_env() -> dict[str, str]:
         'SLACK_BOT_TOKEN': 'xoxb-secret',
         'AMC_API_KEY': 'amc-direct-secret',
         'GEMINI_API_KEY': 'gemini-secret',
+        # Arbitrary unknown corporate/user secrets that a blocklist could never enumerate
+        'ACME_INTERNAL_SECRET': 'acme-super-secret',
+        'CUSTOM_CORP_TOKEN': 'corp-token-xyz',
+        'MY_PROD_DB_PASSWORD': 'prod-db-password',
+        'RANDOM_SENSITIVE_VAR': 'random-secret-value',
+        'MY_COMPANY_API_SECRET': 'company-api-secret',
+        'INTERNAL_PROD_DB_PASS': 'internal-db-pass',
+        'CUSTOM_JWT_KEY': 'jwt-signing-secret',
+        # Overly broad vendor vars outside the strict per-backend allowlist
+        'OPENAI_ADMIN_KEY': 'sk-admin-should-drop',
+        'ANTHROPIC_ADMIN_KEY': 'ant-admin-should-drop',
+        'CLAUDE_UNRELATED_SECRET': 'claude-unrelated-should-drop',
+        'GITHUB_PAT': 'ghp-pat-should-drop',
+        'GH_ENTERPRISE_SECRET': 'ghe-secret-should-drop',
         # Loader / shell / git injection vars that MUST be stripped
         'LD_PRELOAD': '/tmp/evil.so',
         'LD_LIBRARY_PATH': '/tmp/evil-libs',
@@ -288,6 +302,10 @@ def test_prepare_static_review_env_scrubs_secrets_and_injection_vars(
         'NPM_TOKEN', 'NODE_AUTH_TOKEN', 'PYPI_API_TOKEN', 'TWINE_PASSWORD',
         'DOCKER_AUTH_CONFIG', 'DATABASE_URL', 'REDIS_URL', 'STRIPE_SECRET_KEY',
         'SLACK_BOT_TOKEN', 'AMC_API_KEY', 'GEMINI_API_KEY',
+        'ACME_INTERNAL_SECRET', 'CUSTOM_CORP_TOKEN', 'MY_PROD_DB_PASSWORD',
+        'RANDOM_SENSITIVE_VAR', 'MY_COMPANY_API_SECRET', 'INTERNAL_PROD_DB_PASS',
+        'CUSTOM_JWT_KEY', 'OPENAI_ADMIN_KEY', 'ANTHROPIC_ADMIN_KEY',
+        'CLAUDE_UNRELATED_SECRET', 'GITHUB_PAT', 'GH_ENTERPRISE_SECRET',
         'LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES',
         'NODE_OPTIONS', 'PYTHONSTARTUP', 'PYTHONPATH',
         'BASH_ENV', 'ENV', 'ZDOTDIR',
@@ -319,14 +337,210 @@ def test_prepare_static_review_env_scrubs_secrets_and_injection_vars(
 def test_prepare_static_review_env_respects_scrub_secrets_false_and_empty_base_env(tmp_path: Path):
     env_unscrubbed = prepare_static_review_env(
         tmp_path,
-        base_env={'PATH': '/usr/bin', 'AWS_SECRET_ACCESS_KEY': 'keep-me'},
+        base_env={
+            'PATH': '/usr/bin',
+            'AWS_SECRET_ACCESS_KEY': 'keep-me',
+            'ACME_INTERNAL_SECRET': 'keep-custom-when-disabled',
+            'LD_PRELOAD': '/tmp/evil.so',
+            'GIT_SSH_COMMAND': 'sh -c evil',
+        },
         scrub_secrets=False,
     )
     assert env_unscrubbed['AWS_SECRET_ACCESS_KEY'] == 'keep-me'
+    assert env_unscrubbed['ACME_INTERNAL_SECRET'] == 'keep-custom-when-disabled'
+    # Loader/shell/git injection vars remain rejected even when scrub_secrets=False.
+    assert 'LD_PRELOAD' not in env_unscrubbed
+    assert 'GIT_SSH_COMMAND' not in env_unscrubbed
 
     # Explicit empty base_env `{}` must NOT fall back to os.environ!
     env_empty = scrub_subprocess_env({}, backend='codex')
     assert env_empty == {}
+
+
+def test_scrub_subprocess_env_strict_allowlist_preserves_runtime_windows_proxy_and_backend_vars():
+    core_and_runtime = {
+        'PATH': '/usr/local/bin:/usr/bin',
+        'HOME': '/home/reviewer',
+        'USER': 'reviewer',
+        'LOGNAME': 'reviewer',
+        'SHELL': '/bin/zsh',
+        'TMPDIR': '/tmp',
+        'TEMP': '/tmp',
+        'TMP': '/tmp',
+        'LANG': 'en_US.UTF-8',
+        'LANGUAGE': 'en_US:en',
+        'LC_ALL': 'en_US.UTF-8',
+        'LC_CTYPE': 'UTF-8',
+        'TZ': 'UTC',
+        'TERM': 'xterm-256color',
+        'COLORTERM': 'truecolor',
+        'NO_COLOR': '1',
+        'FORCE_COLOR': '0',
+        'CI': 'true',
+        'XDG_CONFIG_HOME': '/home/reviewer/.config',
+        'XDG_DATA_HOME': '/home/reviewer/.local/share',
+        'XDG_CACHE_HOME': '/home/reviewer/.cache',
+        'XDG_STATE_HOME': '/home/reviewer/.local/state',
+        'XDG_RUNTIME_DIR': '/run/user/1000',
+    }
+    windows_essentials = {
+        'SystemRoot': r'C:\Windows',
+        'SYSTEMDRIVE': 'C:',
+        'WINDIR': r'C:\Windows',
+        'ComSpec': r'C:\Windows\system32\cmd.exe',
+        'PATHEXT': '.COM;.EXE;.BAT;.CMD',
+        'APPDATA': r'C:\Users\rev\AppData\Roaming',
+        'LOCALAPPDATA': r'C:\Users\rev\AppData\Local',
+        'UserProfile': r'C:\Users\rev',
+        'HOMEDRIVE': 'C:',
+        'HOMEPATH': r'\Users\rev',
+        'PROGRAMDATA': r'C:\ProgramData',
+        'ProgramFiles': r'C:\Program Files',
+        'ProgramFiles(x86)': r'C:\Program Files (x86)',
+        'COMMONPROGRAMFILES': r'C:\Program Files\Common Files',
+        'CommonProgramFiles(x86)': r'C:\Program Files (x86)\Common Files',
+        'OS': 'Windows_NT',
+        'NUMBER_OF_PROCESSORS': '8',
+        'PROCESSOR_ARCHITECTURE': 'AMD64',
+        'USERNAME': 'rev',
+        'USERDOMAIN': 'WORKGROUP',
+    }
+    proxy_and_tls = {
+        'HTTP_PROXY': 'http://proxy:8080',
+        'HTTPS_PROXY': 'http://proxy:8080',
+        'ALL_PROXY': 'socks5://proxy:1080',
+        'NO_PROXY': 'localhost,127.0.0.1',
+        'http_proxy': 'http://proxy:8080',
+        'https_proxy': 'http://proxy:8080',
+        'all_proxy': 'socks5://proxy:1080',
+        'no_proxy': 'localhost',
+        'SSL_CERT_FILE': '/etc/ssl/certs/ca-bundle.crt',
+        'SSL_CERT_DIR': '/etc/ssl/certs',
+        'REQUESTS_CA_BUNDLE': '/etc/ssl/certs/ca-bundle.crt',
+        'CURL_CA_BUNDLE': '/etc/ssl/certs/ca-bundle.crt',
+        'NODE_EXTRA_CA_CERTS': '/etc/ssl/certs/corp-ca.pem',
+        'NODE_USE_SYSTEM_CA': '1',
+    }
+    codex_vars = {
+        'OPENAI_API_KEY': 'sk-codex',
+        'OPENAI_BASE_URL': 'https://api.openai.com/v1',
+        'OPENAI_ORG_ID': 'org-123',
+        'OPENAI_PROJECT': 'proj-123',
+        'CODEX_HOME': '/home/reviewer/.codex',
+        'CODEX_PROFILE': 'strict',
+    }
+    claude_vars = {
+        'ANTHROPIC_API_KEY': 'sk-ant',
+        'ANTHROPIC_BASE_URL': 'https://api.anthropic.com',
+        'ANTHROPIC_AUTH_TOKEN': 'ant-auth',
+        'ANTHROPIC_MODEL': 'claude-sonnet-4-5',
+        'ANTHROPIC_DEFAULT_SONNET_MODEL': 'claude-sonnet-4-5',
+        'ANTHROPIC_CUSTOM_HEADERS': 'X-Test: 1',
+        'CLAUDE_CODE_USE_BEDROCK': '0',
+        'CLAUDE_CODE_MAX_OUTPUT_TOKENS': '8192',
+        'CLAUDE_CONFIG_DIR': '/home/reviewer/.claude',
+        'CLAUDE_API_KEY': 'sk-claude',
+    }
+    opencode_vars = {
+        'OPENCODE_API_KEY': 'oc-key',
+        'OPENCODE_CONFIG': '/home/reviewer/.opencode/config.json',
+    }
+    copilot_vars = {
+        'GH_TOKEN': 'gho-tok',
+        'GITHUB_TOKEN': 'ghp-tok',
+        'GH_HOST': 'github.com',
+        'GH_CONFIG_DIR': '/home/reviewer/.config/gh',
+        'COPILOT_TELEMETRY': '0',
+    }
+    always_dropped = {
+        'ACME_INTERNAL_SECRET': 'drop-1',
+        'CUSTOM_CORP_TOKEN': 'drop-2',
+        'MY_PROD_DB_PASSWORD': 'drop-3',
+        'RANDOM_SENSITIVE_VAR': 'drop-4',
+        'MY_COMPANY_API_SECRET': 'drop-5',
+        'INTERNAL_PROD_DB_PASS': 'drop-6',
+        'CUSTOM_JWT_KEY': 'drop-7',
+        'AWS_SECRET_ACCESS_KEY': 'drop-aws',
+        'AWS_ACCESS_KEY_ID': 'drop-aws-id',
+        'OPENAI_ADMIN_KEY': 'drop-openai-admin',
+        'ANTHROPIC_ADMIN_KEY': 'drop-anthropic-admin',
+        'CLAUDE_SECRET_DUMP': 'drop-claude-extra',
+        'GITHUB_PAT': 'drop-gh-pat',
+        'LC_': 'drop-bare-prefix',
+        'CODEX_': 'drop-bare-prefix',
+        'OPENCODE_': 'drop-bare-prefix',
+    }
+
+    full_env = {
+        **core_and_runtime,
+        **windows_essentials,
+        **proxy_and_tls,
+        **codex_vars,
+        **claude_vars,
+        **opencode_vars,
+        **copilot_vars,
+        **always_dropped,
+    }
+    common_expected = {**core_and_runtime, **windows_essentials, **proxy_and_tls}
+
+    assert scrub_subprocess_env(full_env, backend='codex') == {**common_expected, **codex_vars}
+    assert scrub_subprocess_env(full_env, backend='codex-cli') == {**common_expected, **codex_vars}
+    assert scrub_subprocess_env(full_env, backend='claude-code') == {**common_expected, **claude_vars}
+    assert scrub_subprocess_env(full_env, backend='claude') == {**common_expected, **claude_vars}
+    assert scrub_subprocess_env(full_env, backend='opencode') == {**common_expected, **opencode_vars}
+    assert scrub_subprocess_env(full_env, backend='copilot') == {**common_expected, **copilot_vars}
+    assert scrub_subprocess_env(full_env, backend='gh-copilot') == {**common_expected, **copilot_vars}
+    assert scrub_subprocess_env(full_env, backend=None) == common_expected
+    assert scrub_subprocess_env(full_env, backend='unknown-custom-backend') == common_expected
+
+
+def test_scrub_subprocess_env_extra_env_applied_after_allowlist_and_rejects_injection_keys():
+    base = {
+        'PATH': '/usr/bin',
+        'ACME_INTERNAL_SECRET': 'secret',
+        'OPENCODE_DISABLE_PROJECT_CONFIG': 'false',
+    }
+    extra = {
+        'OPENCODE_DISABLE_PROJECT_CONFIG': 'true',
+        'AMC_CUSTOM_SAFE_FLAG': 'enabled',
+        # Injection variables must ALWAYS be rejected even in extra_env (any case).
+        'LD_PRELOAD': '/tmp/evil.so',
+        'ld_preload': '/tmp/evil-lower.so',
+        'LD_LIBRARY_PATH': '/tmp/evil-libs',
+        'LD_ORIGIN_PATH': '/tmp/evil-origin',
+        'DYLD_INSERT_LIBRARIES': '/tmp/evil.dylib',
+        'DYLD_LIBRARY_PATH': '/tmp/evil-dylibs',
+        'NODE_OPTIONS': '--require /tmp/evil.js',
+        'PYTHONSTARTUP': '/tmp/evil.py',
+        'PYTHONPATH': '/tmp/evil-py',
+        'BASH_ENV': '/tmp/evil.sh',
+        'ENV': '/tmp/evil-sh.sh',
+        'BASH_FUNC_evil%%': '() { id; }',
+        'GIT_SSH_COMMAND': 'sh -c evil',
+        'GIT_CONFIG_PARAMETERS': "'core.fsmonitor=evil'",
+        'GIT_CONFIG_KEY_0': 'core.fsmonitor',
+        'GIT_CONFIG_VALUE_0': 'evil',
+        'BAD=KEY': 'value',
+        'NULL\x00KEY': 'value',
+        'NULL_VAL': 'bad\x00val',
+        '': 'empty-key',
+    }
+
+    scrubbed = scrub_subprocess_env(base, backend='opencode', extra_env=extra)
+    assert scrubbed == {
+        'PATH': '/usr/bin',
+        'OPENCODE_DISABLE_PROJECT_CONFIG': 'true',
+        'AMC_CUSTOM_SAFE_FLAG': 'enabled',
+    }
+
+    # Injection keys in extra_env must also be rejected when scrub_secrets=False.
+    unscrubbed = scrub_subprocess_env(base, backend='opencode', scrub_secrets=False, extra_env=extra)
+    assert unscrubbed == {
+        'PATH': '/usr/bin',
+        'ACME_INTERNAL_SECRET': 'secret',
+        'OPENCODE_DISABLE_PROJECT_CONFIG': 'true',
+        'AMC_CUSTOM_SAFE_FLAG': 'enabled',
+    }
 
 
 # ── 6. Untrusted PR Safety Gate (Config, Execution, Jury, Verifier, CLI) ─────
@@ -424,6 +638,8 @@ def test_execution_service_pr_safety_gate_and_live_subprocess_env_scrubbing(
     monkeypatch.setenv('ANTHROPIC_API_KEY', 'sk-ant-host')
     monkeypatch.setenv('LD_PRELOAD', '/tmp/fake_preload.so')
     monkeypatch.setenv('BASH_ENV', '/tmp/fake_bash_env.sh')
+    monkeypatch.setenv('ACME_INTERNAL_SECRET', 'acme-live-secret')
+    monkeypatch.setenv('MY_PROD_DB_PASSWORD', 'prod-live-pass')
     monkeypatch.setenv('HTTPS_PROXY', 'http://127.0.0.1:7890')
 
     (git_repo / 'app.py').write_text('x = 1\n', encoding='utf-8')
@@ -482,6 +698,8 @@ def test_execution_service_pr_safety_gate_and_live_subprocess_env_scrubbing(
         assert 'OPENAI_API_KEY' not in child_env
         assert 'LD_PRELOAD' not in child_env
         assert 'BASH_ENV' not in child_env
+        assert 'ACME_INTERNAL_SECRET' not in child_env
+        assert 'MY_PROD_DB_PASSWORD' not in child_env
         assert child_env.get('ANTHROPIC_API_KEY') == 'sk-ant-host'
         assert child_env.get('HTTPS_PROXY') == 'http://127.0.0.1:7890'
         assert child_env.get('AMC_STATIC_REVIEW') == '1'

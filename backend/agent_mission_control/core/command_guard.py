@@ -127,12 +127,14 @@ _STDBUF_VALUE_FLAGS = frozenset({'-i', '-o', '-e'})
 
 # ── Subprocess Environment Hardening ─────────────────────────────────────────
 # Dynamic-linker, runtime, shell-startup, and git/ssh hook injection variables
-# that must never be inherited by untrusted review agent subprocesses.
+# that must never be inherited by — or injected via `extra_env` into — untrusted
+# review agent subprocesses.
 _INJECTION_ENV_EXACT = frozenset({
     'LD_PRELOAD',
     'LD_LIBRARY_PATH',
     'LD_AUDIT',
     'LD_DEBUG',
+    'LD_CONFIG',
     'DYLD_INSERT_LIBRARIES',
     'DYLD_LIBRARY_PATH',
     'DYLD_FRAMEWORK_PATH',
@@ -143,6 +145,9 @@ _INJECTION_ENV_EXACT = frozenset({
     'PYTHONSTARTUP',
     'PYTHONPATH',
     'PYTHONHOME',
+    'PYTHONUSERBASE',
+    'PYTHONINSPECT',
+    'PYTHONBREAKPOINT',
     'PERL5OPT',
     'PERL5LIB',
     'RUBYOPT',
@@ -161,6 +166,7 @@ _INJECTION_ENV_EXACT = frozenset({
     'GLOBIGNORE',
     'GIT_SSH_COMMAND',
     'GIT_SSH',
+    'GIT_PROXY_COMMAND',
     'GIT_ASKPASS',
     'SSH_ASKPASS',
     'SSH_AUTH_SOCK',
@@ -173,114 +179,162 @@ _INJECTION_ENV_EXACT = frozenset({
     'GIT_EXTERNAL_DIFF',
     'GIT_PAGER',
     'GIT_EDITOR',
+    'GIT_DIR',
+    'GIT_WORK_TREE',
+    'GIT_INDEX_FILE',
+    'GIT_OBJECT_DIRECTORY',
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES',
 })
 
 _INJECTION_ENV_PREFIXES = (
+    'LD_',
+    'DYLD_',
+    'BASH_FUNC_',
     'GIT_CONFIG_KEY_',
     'GIT_CONFIG_VALUE_',
 )
 
-# Host cloud, package-registry, database, and SaaS credentials unrelated to
-# static code review. Always stripped when `scrub_secrets=True`.
-_SENSITIVE_ENV_EXACT = frozenset({
-    'GOOGLE_APPLICATION_CREDENTIALS',
-    'NPM_TOKEN',
-    'NODE_AUTH_TOKEN',
-    'YARN_NPM_AUTH_TOKEN',
-    'NPM_CONFIG__AUTHTOKEN',
-    'PYPI_API_TOKEN',
-    'TWINE_PASSWORD',
-    'TWINE_USERNAME',
-    'UV_PUBLISH_TOKEN',
-    'CARGO_REGISTRY_TOKEN',
-    'NUGET_API_KEY',
-    'GEM_HOST_API_KEY',
-    'DATABASE_URL',
-    'POSTGRES_URL',
-    'POSTGRES_PASSWORD',
-    'PGPASSWORD',
-    'MYSQL_PWD',
-    'MONGODB_URI',
-    'MONGO_URI',
-    'REDIS_URL',
-    'REDIS_PASSWORD',
-    'AMQP_URL',
-    'RABBITMQ_URL',
-    'KUBECONFIG',
-    'DD_API_KEY',
-    'DD_APP_KEY',
-    'SENTRY_DSN',
-    'SENTRY_AUTH_TOKEN',
-    'GITLAB_TOKEN',
-    'GL_TOKEN',
-    'BITBUCKET_TOKEN',
-    'HF_TOKEN',
-    'HUGGING_FACE_HUB_TOKEN',
-    'AMC_API_KEY',
-    'AMC_ALLOW_UNSAFE_PR_BACKEND',
-    # Third-party LLM provider keys not belonging to a single CLI backend
-    'GEMINI_API_KEY',
-    'GOOGLE_API_KEY',
-    'OPENROUTER_API_KEY',
-    'DEEPSEEK_API_KEY',
-    'MISTRAL_API_KEY',
-    'COHERE_API_KEY',
-    'GROQ_API_KEY',
-    'TOGETHER_API_KEY',
-    'FIREWORKS_API_KEY',
-    'XAI_API_KEY',
-    'MOONSHOT_API_KEY',
-    'ZHIPU_API_KEY',
-    'DASHSCOPE_API_KEY',
+# Strict allowlist: when `scrub_secrets=True` (default), review subprocesses ONLY
+# receive explicitly permitted OS/runtime/proxy/TLS variables plus the active
+# backend's own auth/config variables. Arbitrary unknown corporate/user secrets
+# (e.g. MY_COMPANY_API_SECRET, INTERNAL_PROD_DB_PASS, CUSTOM_JWT_KEY) are
+# dropped by default rather than relying on a finite secret blocklist.
+_CORE_ALLOWED_ENV_EXACT = frozenset({
+    'PATH',
+    'HOME',
+    'USER',
+    'LOGNAME',
+    'SHELL',
+    'TMPDIR',
+    'TEMP',
+    'TMP',
+    'LANG',
+    'LANGUAGE',
+    'TZ',
+    'TERM',
+    'COLORTERM',
+    'NO_COLOR',
+    'FORCE_COLOR',
+    'CI',
+    'XDG_CONFIG_HOME',
+    'XDG_DATA_HOME',
+    'XDG_CACHE_HOME',
+    'XDG_STATE_HOME',
+    'XDG_RUNTIME_DIR',
 })
 
-_SENSITIVE_ENV_PREFIXES = (
-    'AWS_',
-    'AZURE_',
-    'GCP_',
-    'GCLOUD_',
-    'CLOUDSDK_',
-    'DOCKER_',
-    'KUBERNETES_',
-    'STRIPE_',
-    'SLACK_',
-    'TWILIO_',
-    'SENDGRID_',
-    'DATADOG_',
-    'VAULT_',
-    'HEROKU_',
-    'VERCEL_',
-    'NETLIFY_',
-    'CLOUDFLARE_',
-    'CF_API_',
-    'DIGITALOCEAN_',
-    'SUPABASE_',
-    'FIREBASE_',
-    'TWINE_',
-    'POETRY_PYPI_TOKEN_',
-    'CARGO_REGISTRIES_',
+_CORE_ALLOWED_ENV_PREFIXES = (
+    'LC_',
 )
 
-# Backend-scoped auth/config variable namespaces: only the active backend's
-# namespace is preserved; all sibling backends' credentials are scrubbed so a
-# compromised or prompt-injected review run cannot steal cross-provider tokens.
-_BACKEND_ENV_GROUPS: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {
-    'codex': (('CODEX_', 'OPENAI_'), frozenset()),
-    'claude-code': (('ANTHROPIC_', 'CLAUDE_'), frozenset()),
-    'opencode': (('OPENCODE_',), frozenset()),
-    'copilot': (('GH_', 'COPILOT_'), frozenset({'GITHUB_TOKEN', 'GITHUB_PAT'})),
+_WINDOWS_ALLOWED_ENV_EXACT = frozenset({
+    'SYSTEMROOT',
+    'SYSTEMDRIVE',
+    'WINDIR',
+    'COMSPEC',
+    'PATHEXT',
+    'APPDATA',
+    'LOCALAPPDATA',
+    'USERPROFILE',
+    'HOMEDRIVE',
+    'HOMEPATH',
+    'PROGRAMDATA',
+    'PROGRAMFILES',
+    'PROGRAMFILES(X86)',
+    'COMMONPROGRAMFILES',
+    'COMMONPROGRAMFILES(X86)',
+    'OS',
+    'NUMBER_OF_PROCESSORS',
+    'PROCESSOR_ARCHITECTURE',
+    'USERNAME',
+    'USERDOMAIN',
+})
+
+_PROXY_TLS_ALLOWED_ENV_EXACT = frozenset({
+    'HTTP_PROXY',
+    'HTTPS_PROXY',
+    'ALL_PROXY',
+    'NO_PROXY',
+    'SSL_CERT_FILE',
+    'SSL_CERT_DIR',
+    'REQUESTS_CA_BUNDLE',
+    'CURL_CA_BUNDLE',
+    'NODE_EXTRA_CA_CERTS',
+    'NODE_USE_SYSTEM_CA',
+})
+
+_BASE_ALLOWED_ENV_EXACT = (
+    _CORE_ALLOWED_ENV_EXACT
+    | _WINDOWS_ALLOWED_ENV_EXACT
+    | _PROXY_TLS_ALLOWED_ENV_EXACT
+)
+
+_BASE_ALLOWED_ENV_PREFIXES = _CORE_ALLOWED_ENV_PREFIXES
+
+# Backend-scoped auth/config allowlists: only the active backend's explicit
+# variables are forwarded; unspecified (`None`) or unknown backends receive
+# core OS + Windows runtime + proxy/TLS variables only.
+_BACKEND_ALLOWED_ENV: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
+    'codex': (
+        frozenset({
+            'OPENAI_API_KEY',
+            'OPENAI_BASE_URL',
+            'OPENAI_ORG_ID',
+            'OPENAI_PROJECT',
+        }),
+        ('CODEX_',),
+    ),
+    'claude-code': (
+        frozenset({
+            'ANTHROPIC_API_KEY',
+            'ANTHROPIC_BASE_URL',
+            'ANTHROPIC_AUTH_TOKEN',
+            'ANTHROPIC_MODEL',
+            'ANTHROPIC_CUSTOM_HEADERS',
+            'CLAUDE_CONFIG_DIR',
+            'CLAUDE_API_KEY',
+        }),
+        ('ANTHROPIC_DEFAULT_', 'CLAUDE_CODE_'),
+    ),
+    'opencode': (
+        frozenset(),
+        ('OPENCODE_',),
+    ),
+    'copilot': (
+        frozenset({
+            'GH_TOKEN',
+            'GITHUB_TOKEN',
+            'GH_HOST',
+            'GH_CONFIG_DIR',
+        }),
+        ('COPILOT_',),
+    ),
 }
 
 
-def _should_strip_env_var(key: str, *, active_backend: str | None) -> bool:
+def _matches_prefix(upper: str, prefixes: tuple[str, ...]) -> bool:
+    return any(len(upper) > len(prefix) and upper.startswith(prefix) for prefix in prefixes)
+
+
+def _is_injection_env_var(key: str) -> bool:
     upper = key.upper()
-    if upper in _INJECTION_ENV_EXACT or any(upper.startswith(prefix) for prefix in _INJECTION_ENV_PREFIXES):
+    if upper in _INJECTION_ENV_EXACT:
         return True
-    if upper in _SENSITIVE_ENV_EXACT or any(upper.startswith(prefix) for prefix in _SENSITIVE_ENV_PREFIXES):
+    return _matches_prefix(upper, _INJECTION_ENV_PREFIXES)
+
+
+def _is_allowed_env_var(key: str, *, active_backend: str | None) -> bool:
+    if _is_injection_env_var(key):
+        return False
+    upper = key.upper()
+    if upper in _BASE_ALLOWED_ENV_EXACT or _matches_prefix(upper, _BASE_ALLOWED_ENV_PREFIXES):
         return True
-    for group_backend, (prefixes, exact_names) in _BACKEND_ENV_GROUPS.items():
-        if upper in exact_names or any(upper.startswith(prefix) for prefix in prefixes):
-            return group_backend != active_backend
+    if active_backend is not None:
+        backend_spec = _BACKEND_ALLOWED_ENV.get(active_backend)
+        if backend_spec is not None:
+            exact_names, prefixes = backend_spec
+            if upper in exact_names or _matches_prefix(upper, prefixes):
+                return True
     return False
 
 
@@ -291,31 +345,38 @@ def scrub_subprocess_env(
     scrub_secrets: bool = True,
     extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Return a sanitized subprocess environment with cross-provider secret isolation.
+    """Return a sanitized subprocess environment built from a strict allowlist.
 
-    Strips unrelated host credentials (cloud, package registries, databases,
-    SaaS tokens, ``GITHUB_TOKEN``/``GH_TOKEN`` except for ``copilot``, and
-    cross-provider LLM keys) plus loader/shell/git injection variables while
-    preserving standard runtime variables (``PATH``, ``HOME``, ``USER``,
-    ``TMPDIR``/``TEMP``/``TMP``, ``LANG``/``LC_*``, ``TERM``, ``XDG_*``, proxy
-    and TLS CA settings) and the active backend's own auth/config variables.
+    When ``scrub_secrets=True`` (the default), constructs the child environment
+    strictly from explicit allowlists of essential OS/POSIX/Windows runtime,
+    network proxy/TLS CA, and active-backend auth/config variables so arbitrary
+    unknown host secrets (cloud, database, SaaS, corporate tokens, or sibling
+    provider keys) are never inherited. Loader, shell-startup, and git/SSH
+    injection variables are rejected unconditionally, including from
+    ``extra_env``.
     """
     source = os.environ if base_env is None else base_env
     active_backend = normalize_agent_name(backend)
-    if scrub_secrets:
-        env = {
-            str(k): str(v)
-            for k, v in source.items()
-            if not _should_strip_env_var(str(k), active_backend=active_backend)
-        }
-    else:
-        env = {str(k): str(v) for k, v in source.items()}
+    env: dict[str, str] = {}
+    for raw_k, raw_v in source.items():
+        key = str(raw_k)
+        val = str(raw_v)
+        if not key or '=' in key or '\x00' in key or '\x00' in val:
+            continue
+        if scrub_secrets:
+            if not _is_allowed_env_var(key, active_backend=active_backend):
+                continue
+        elif _is_injection_env_var(key):
+            continue
+        env[key] = val
 
     if extra_env:
         for raw_key, raw_val in extra_env.items():
             key = str(raw_key)
             val = str(raw_val)
-            if not key or '\x00' in key or '\x00' in val:
+            if not key or '=' in key or '\x00' in key or '\x00' in val:
+                continue
+            if _is_injection_env_var(key):
                 continue
             if sys.platform == 'win32':
                 for existing in [k for k in env if k.upper() == key.upper() and k != key]:
