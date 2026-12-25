@@ -33,7 +33,7 @@ flowchart LR
     bus["In-Process EventBus<br/>bounded queues + SQLite resync"]
     jury["Blind Jury & Cold Falsification<br/>blind_jury_service / verification_service"]
     tracker["FindingTracker + finding_matcher<br/>cross-agent / cross-language matching"]
-    policy["Gate Policy & Guardrails<br/>gate_policy / command_guard"]
+    policy["Gate Policy & Env Scrubbing<br/>gate_policy / command_guard"]
     compiler["Context Compiler<br/>patch + snippets + commits"]
     exporters["Exporters & Integrations<br/>SARIF 2.1.0 / PR Comment / Markdown"]
 
@@ -97,7 +97,7 @@ flowchart LR
 | **Orchestration & State Layer** | `backend/agent_mission_control/core/execution.py`, `mission_engine.py`, `worktree.py`, `event_bus.py`, `validation.py`, `recovery.py`, `round_plan.py`, `reviewer_selection.py` | 每任务互斥占位（启动/验证/冷证伪/盲审/删除共享）、多轮快照刷新、进程树清理、EventBus 实时事件分发、异常重启恢复 |
 | **Matching & Tracking Layer** | `backend/agent_mission_control/core/finding_matcher.py`, `finding_tracker.py`, `services/review_result_service.py`, `services/review_history.py` | 跨 Agent / 跨语言统一 finding 匹配内核（规范分类族、代码符号锚点、行距衰减）、SQLite 跨轮状态机（`new` / `persistent` / `unverified` / `likely_fixed` + 人工 `resolved` / `dismissed`） |
 | **Verification & Jury Layer** | `backend/agent_mission_control/services/verification_service.py`, `blind_jury_service.py`, `core/verification_protocol.py` | 冻结同快照上的 1 轮跨模型 Cold Falsification 与双模型并行 Blind Dual-Review Jury，独立证据写入 `finding_attestations` |
-| **Context & Policy Layer** | `backend/agent_mission_control/core/context_compiler.py`, `gate_policy.py`, `command_guard.py`, `path_filter.py`, `presets.py`, `config.py`, `backend_detector.py` | 自适应上下文编译、预设模板、路径过滤、`--fail-on`/`--fail-on-new` 与 `.amcignore`/`.amc.yaml` 抑制规则、静态审查 PATH shim 护栏、本机 CLI 动态能力发现 |
+| **Context & Policy Layer** | `backend/agent_mission_control/core/context_compiler.py`, `gate_policy.py`, `command_guard.py`, `path_filter.py`, `presets.py`, `config.py`, `backend_detector.py` | 自适应上下文编译、预设模板、路径过滤、`--fail-on`/`--fail-on-new` 与 `.amcignore`/`.amc.yaml` 抑制规则、子进程环境变量脱敏（secret/loader scrubbing）与次级 PATH shim 护栏、非信任 PR 后端安全门禁、本机 CLI 动态能力发现 |
 | **Integration & Export Layer** | `backend/agent_mission_control/adapters/`, `services/local_review_service.py`, `mcp_service.py`, `sarif_exporter.py`, `pr_comment_service.py`, `markdown_exporter.py`, `hook_service.py`, `ci_workflow.py`, `stats_service.py`, `editor_service.py` | 多 Agent CLI 适配（`codex`, `claude-code`, `opencode`, `copilot`）与 `direct_api_adapter.py`、SARIF 2.1.0、幂等 PR 置顶评论、Git pre-push hook、GitHub Actions 模板、统计分析 |
 | **Persistence Layer** | `backend/agent_mission_control/core/db.py`, `core/paths.py`, `services/artifact_store.py` | 平台数据目录管理、`DataDirLock`、SQLite schema v4（`tasks`, `runs`, `events`, `task_event_seq`, `check_runs`, `findings`, `finding_sync_state`, `finding_attestations`, `task_leases`） |
 
@@ -129,7 +129,7 @@ sequenceDiagram
     E->>C: compile_task(task)
     C->>W: Read candidate files & hunk snippets
     C-->>E: Compiled context + prompt
-    E->>R: Run agent CLI (Codex --sandbox read-only / PATH guard)
+    E->>R: Untrusted PR gate + scrubbed env + isolated CLI/HTTP
     loop Streaming output
         R-->>E: Output lines / structured events
         E->>D: Persist Event (monotonic seq)
@@ -283,20 +283,36 @@ flowchart TD
 
 ## 8. 组件职责边界
 
+### 适配器安全隔离矩阵与非信任 PR 门禁
+
+Mission Control 对不同后端的隔离层级保持透明，并在远端 GitHub PR（`pull_request`）场景下跨 CLI、Web、MCP、Cold Falsification 与 Blind Jury 统一强制执行**非信任 PR 安全门禁**：
+
+| 后端 | 隔离配置与加固机制 | 非信任 PR 默认策略 |
+|---|---|---|
+| **Codex CLI** (`codex`) | OS 级只读沙箱（`--sandbox read-only`），非信任仓库禁用项目配置，子进程环境变量脱敏 | **默认放行**（安全） |
+| **Claude Code** (`claude-code`) | 只读工具锁定（`--permission-mode dontAsk`、`--tools Read,Grep,Glob`、`--allowedTools Read,Grep,Glob`、`--disallowedTools Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch`），禁用项目配置/Hook/MCP/斜杠命令（`--setting-sources user --strict-mcp-config --disable-slash-commands`），子进程环境变量脱敏（不启用跳过权限校验模式） | **默认放行**（安全） |
+| **OpenCode** (`opencode`) | `OPENCODE_DISABLE_PROJECT_CONFIG=true` + 子进程环境变量脱敏；无 OS 沙箱 | **默认拦截**（需显式 `--allow-unsafe-pr-backend` / `AMC_ALLOW_UNSAFE_PR_BACKEND=1`） |
+| **Copilot CLI** (`copilot`) | `--deny-tool=shell --deny-tool=write`（绝不启用全工具自动放行）+ 子进程环境变量脱敏；无法跨版本保证禁用全部项目级配置 | **默认拦截**（需显式 `--allow-unsafe-pr-backend` / `AMC_ALLOW_UNSAFE_PR_BACKEND=1`） |
+| **Direct API** (`direct_api`) | 纯 HTTP（`DirectAPIAdapter`），零本地子进程执行 | **默认放行**（安全） |
+
+- **环境变量脱敏（`core/command_guard.py`）**：启动任意 CLI 子进程前，剥离无关宿主令牌、云/数据库/包仓库密钥（`AWS_*`、`AZURE_*`、`GOOGLE_APPLICATION_CREDENTIALS`、`NPM_TOKEN`、`PYPI_API_TOKEN`、`DATABASE_URL`、`REDIS_URL`、`STRIPE_*`、`SLACK_*`、跨供应商 LLM 密钥以及非 Copilot 场景的 `GITHUB_TOKEN`/`GH_TOKEN`）与加载器/Shell/Git 注入变量（`LD_PRELOAD`、`LD_LIBRARY_PATH`、`DYLD_INSERT_LIBRARIES`、`NODE_OPTIONS`、`PYTHONSTARTUP`、`PYTHONPATH`、`BASH_ENV`、`ENV`、`ZDOTDIR`、`GIT_SSH_COMMAND`、`GIT_ASKPASS`、`SSH_ASKPASS`、`GIT_CONFIG_PARAMETERS`、`GIT_CONFIG_COUNT`），仅保留必要运行路径、代理/SSL 证书与当前后端自身鉴权变量。
+- **PATH shim 定位**：`command_guard.py` 的 PATH shim 仅作为次级纵深防线，**不是** OS 级沙箱，无法阻断绝对路径调用或进程内能力。
+- **本地未提交改动（`local_diff`）**：对开发者自己的本地仓库，所有后端仍可正常运行；`amc doctor` 会直接展示每个适配器的隔离级别与非信任 PR 放行状态。
+
 ### 框架负责
 
 - 零侵入本地快照（含未提交子模块显式提示）与隔离 worktree 生命周期管理；
 - 多轮任务编排、跨进程 SQLite 租约与进程树清理；
 - 上下文编译、预设聚焦、路径范围过滤与策略门禁（`--fail-on` / `.amcignore`）；
-- 多 Agent CLI 适配、动态能力探测与非 LLM 静态预检（`amc doctor`）；
-- 跨轮 `FindingTracker`、统一 `finding_matcher`、Cold Falsification 与 Blind Dual-Review Jury；
+- 多 Agent CLI 适配、子进程环境变量脱敏、非信任 PR 安全门禁、动态能力探测与非 LLM 静态预检（`amc doctor`）；
+- 跨轮 `FindingTracker`、统一 `finding_matcher`（含纯中文/跨语言匹配）、Cold Falsification 与 Blind Dual-Review Jury；
 - 实时 EventBus SSE、SARIF 2.1.0 导出、幂等 PR 置顶评论、Git pre-push hook 与统计分析。
 
 ### 框架不负责
 
 - 替代底层模型的推理能力或绕过账号订阅/额度限制；
 - 自动修改业务代码或自动合并 PR；
-- 提供强 OS 级容器沙箱（仅 Codex CLI 原生启用 `--sandbox read-only`，其他后端为 PATH shim 护栏）；
+- 为所有后端提供统一的强 OS 级容器沙箱（仅 Codex CLI 原生启用 `--sandbox read-only`，Claude Code 依赖只读工具与项目配置锁定，Direct API 为纯 HTTP 零子进程，OpenCode/Copilot 无 OS 沙箱且在非信任 PR 上默认拦截；PATH shim 仅作次级护栏而非沙箱）；
 - 充当云端托管的多租户 SaaS 平台。
 
 ---

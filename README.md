@@ -62,7 +62,7 @@ Prefer a permanent local install?
 ```bash
 pipx install agent-mission-control   # or: pip install agent-mission-control
 amc review --exit-code               # review local uncommitted changes (or pass a GitHub PR URL)
-amc doctor                           # non-LLM static check of installed agent flags & reasoning levels
+amc doctor                           # non-LLM static check of agent flags, reasoning levels & isolation tiers
 ```
 
 <details>
@@ -255,6 +255,8 @@ During development of Mission Control's own [PR #35](https://github.com/robll-v1
 | **Windows security** | Allowlisted editor names (`code`) resolve to `code.cmd` on Windows, allowing `cmd.exe` to parse untrusted repo filenames. | Required absolute native `.exe` binaries on Windows, `open -t` on macOS, and `shell=False`. |
 | **Truthful UI** | Progress view labeled every backend as "Read-only sandbox" even when only Codex runs `--sandbox read-only`. | Scoped the sandbox badge strictly to Codex and tracked pending round specs during preflight. |
 
+*Scope note:* This is a real self-hosted case study from Mission Control's own development — not a statistical false-positive or recall benchmark across arbitrary repositories. For reproducible offline evaluation of cross-agent, cross-language, and pure-Chinese (zero-ASCII) finding matching and Blind Jury consensus, see [`backend/tests/test_cross_agent_finding_matcher.py`](backend/tests/test_cross_agent_finding_matcher.py).
+
 ---
 
 ## Workbench preview
@@ -272,14 +274,15 @@ During development of Mission Control's own [PR #35](https://github.com/robll-v1
 
 ## Supported agents
 
-| Agent | CLI | Model discovery | Reasoning effort | Read-only sandbox |
+| Agent | Entry / CLI | Model discovery &amp; reasoning | Isolation &amp; env hardening | Untrusted PRs (default) |
 |---|---|---|---|---|
-| **Codex CLI** | `codex` | Local `~/.codex/models_cache.json` / config | Per-model levels (`-c model_reasoning_effort=...`) | Yes (`--sandbox read-only`) |
-| **Claude Code** | `claude` | Local CLI / config | Parsed from `claude --help` (`--effort ...`) | No (PATH guardrail only) |
-| **OpenCode** | `opencode` | Local CLI / catalog cache | Legacy `provider/model#variant` alias | No (PATH guardrail only) |
-| **Copilot CLI** | `gh copilot` | Agent default / config | Not exposed by CLI | No (PATH guardrail only) |
+| **Codex CLI** (`codex`) | `codex` | `~/.codex/models_cache.json` / config; per-model `-c model_reasoning_effort=...` | OS read-only sandbox (`--sandbox read-only`), project config disabled on untrusted repos, scrubbed subprocess env | **Allowed** (safe) |
+| **Claude Code** (`claude-code`) | `claude` | Local CLI / config; `--effort ...` from `claude --help` | Read-only tool lockdown (`--permission-mode dontAsk`, `--tools Read,Grep,Glob`, `--allowedTools Read,Grep,Glob`, `--disallowedTools Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch`), project configs/hooks/MCP/slash commands disabled (`--setting-sources user --strict-mcp-config --disable-slash-commands`), scrubbed subprocess env (no permission-bypass mode) | **Allowed** (safe) |
+| **OpenCode** (`opencode`) | `opencode` | Local CLI / catalog cache; legacy `provider/model#variant` alias | `OPENCODE_DISABLE_PROJECT_CONFIG=true` + scrubbed subprocess env; no OS sandbox | **Blocked** (opt in with `--allow-unsafe-pr-backend`) |
+| **Copilot CLI** (`copilot`) | `gh copilot` | Agent default / config; reasoning not exposed by CLI | `--deny-tool=shell --deny-tool=write` (no blanket all-tool auto-approval) + scrubbed subprocess env; cannot guarantee disabling all project-level configs across versions | **Blocked** (opt in with `--allow-unsafe-pr-backend`) |
+| **Direct API** (`direct_api`) | Pure HTTP (`backend.direct_api`) | Configured endpoint &amp; model (`responses` or `chat` SSE) | Pure HTTP; zero local subprocess execution | **Allowed** (safe) |
 
-Default reasoning is always **`Model default`** (`null` — no reasoning flag passed). Switching agents never leaks the previous agent's model or reasoning setting.
+Default reasoning is always **`Model default`** (`null` — no reasoning flag passed). Switching agents never leaks the previous agent's model or reasoning setting. Local uncommitted diffs (`local_diff`) work on all backends; remote GitHub PRs enforce the untrusted-PR safety gate above by default unless explicitly overridden via `--allow-unsafe-pr-backend` (or `AMC_ALLOW_UNSAFE_PR_BACKEND=1`). Run `amc doctor` to inspect each installed adapter's isolation tier and untrusted-PR status.
 
 ---
 
@@ -301,7 +304,8 @@ Default reasoning is always **`Model default`** (`null` — no reasoning flag pa
 ## Honest boundaries
 
 - **Listed models are not call guarantees.** Model and reasoning lists come from local CLI caches, help output, or config files; only a real request proves account access and quota.
-- **PATH shims are guardrails, not an OS sandbox.** Only Codex CLI runs with `--sandbox read-only` (and the UI only shows the sandbox badge when Codex is active).
+- **Adapter isolation varies by backend — and PATH shims are NOT a sandbox.** Only **Codex CLI** runs inside an OS read-only sandbox (`--sandbox read-only`, with project config disabled on untrusted repos); **Claude Code** enforces read-only tool lockdown (`--permission-mode dontAsk`, `--tools Read,Grep,Glob`, `--allowedTools Read,Grep,Glob`, `--disallowedTools Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch`) plus project config/hook/MCP/slash-command isolation (`--setting-sources user --strict-mcp-config --disable-slash-commands`, without permission-bypass mode); **Direct API** uses pure HTTP with zero local subprocess execution. **OpenCode** (`OPENCODE_DISABLE_PROJECT_CONFIG=true`, no OS sandbox) and **Copilot CLI** (`--deny-tool=shell --deny-tool=write`, cannot guarantee disabling all project-level configs across versions) are **blocked on untrusted GitHub PRs by default** across CLI, Web, MCP, Cold Falsification, and Blind Jury unless explicitly opted in (`--allow-unsafe-pr-backend` / `AMC_ALLOW_UNSAFE_PR_BACKEND=1`). PATH shims (`backend/agent_mission_control/core/command_guard.py`) are only a secondary defense-in-depth belt, NOT an OS sandbox (and the UI only displays the sandbox badge when Codex is active).
+- **Subprocess environment scrubbing limits secret exposure.** Before launching any reviewer CLI subprocess, Mission Control strips unrelated host tokens and cloud/DB/package secrets (`AWS_*`, `AZURE_*`, `GOOGLE_APPLICATION_CREDENTIALS`, `NPM_TOKEN`, `PYPI_API_TOKEN`, `DATABASE_URL`, `REDIS_URL`, `STRIPE_*`, `SLACK_*`, cross-provider LLM keys, and `GITHUB_TOKEN`/`GH_TOKEN` except for Copilot) along with loader/shell/git injection variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `NODE_OPTIONS`, `PYTHONSTARTUP`, `PYTHONPATH`, `BASH_ENV`, `ENV`, `ZDOTDIR`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`), passing only required runtime paths, proxy/SSL cert settings, and the active backend's own authentication variables.
 - **Silence never equals fixed.** Findings omitted in a later round become `Unverified` (or `Likely fixed` when code at that location changed between snapshots) — never automatically `Resolved`.
 - **Uncommitted submodule edits are surfaced explicitly as uncovered.** Parent-repo snapshots capture staged, unstaged, and untracked files in the parent repository only; uncommitted edits inside git submodules are detected and surfaced as `uncovered_submodules` across CLI, JSON, SARIF, MCP, and the Web Workbench banner so you can commit inside the submodule or review it directly.
 - **Cross-process SQLite leases protect shared state.** Web, MCP, CLI, and SDK processes coordinate active runs and orphan worktree cleanup through SQLite task leases so concurrent sessions never interrupt or prune each other's worktrees.

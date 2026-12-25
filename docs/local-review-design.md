@@ -99,7 +99,7 @@ flowchart TD
 
 ## 边界：它不是什么
 
-- **PATH shim 不是系统级沙箱。** `backend/agent_mission_control/core/command_guard.py` 通过在 `PATH` 前注入空操作 shim 拦截误操作命令，但无法阻止显式绝对路径调用；目前仅 **Codex CLI** 启用 `--sandbox read-only`（UI 也仅在 Codex 轮次展示沙箱标签）。
+- **各后端隔离层级不同，PATH shim 绝非系统级沙箱。** `backend/agent_mission_control/core/command_guard.py` 的 PATH shim 仅作为次级纵深防线，无法阻止显式绝对路径调用或进程内能力。目前仅 **Codex CLI** 启用 OS 级 `--sandbox read-only`（非信任仓库禁用项目配置，UI 也仅在 Codex 轮次展示沙箱标签）；**Claude Code** 启用只读工具锁定（`--permission-mode dontAsk`、`--tools Read,Grep,Glob`、`--allowedTools Read,Grep,Glob`、`--disallowedTools Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch`）与项目配置/Hook/MCP/斜杠命令隔离（`--setting-sources user --strict-mcp-config --disable-slash-commands`，不启用跳过权限校验模式）；**Direct API** 为纯 HTTP 调用、零本地子进程执行；而 **OpenCode**（`OPENCODE_DISABLE_PROJECT_CONFIG=true`，无 OS 沙箱）与 **Copilot CLI**（`--deny-tool=shell --deny-tool=write`，无法跨版本保证禁用全部项目级配置）在非信任 GitHub PR 上默认被安全门禁拦截，仅在显式指定 `--allow-unsafe-pr-backend` / `AMC_ALLOW_UNSAFE_PR_BACKEND=1` 时放行（本地 diff 仍可正常运行）。所有 CLI 子进程启动前都会执行环境变量脱敏，剥离无关宿主云/数据库/包仓库令牌、跨供应商 LLM 密钥与加载器/Shell/Git 注入变量。
 - **不是离线推理。** 框架本身不托管模型，底层 Agent CLI 仍需连接其服务商，断网无法推理。
 - **不保证账号与额度可用。** 模型列表和推理档位来自本机缓存、`--help` 或配置文件；只有真实发起请求才证明账号有权限与额度。
 - **父仓库快照不含子模块未提交改动。** 快照仅记录 submodule gitlink，但 `detect_dirty_submodules` 会在 CLI、JSON、SARIF、MCP 与 Web 工作台横幅显式标出 `uncovered_submodules`，不再静默遗漏。
@@ -116,6 +116,7 @@ flowchart TD
 | 取消在运行中与 preflight/prepare 阶段均生效，且取消结果强制 `inconclusive` | `backend/tests/test_abort_semantics.py`、`backend/tests/test_preflight_cancellation.py` |
 | 取消与超时完整清理子进程树 | `backend/tests/test_process_tree_cleanup.py` |
 | SQLite `FindingTracker` 跨轮状态、`likely_fixed`、重开/忽略与幂等同步 | `backend/tests/test_p3_findings.py` |
+| 跨 Agent、跨语言与纯中文（零 ASCII）问题匹配及双模型盲审共识基准 | [`backend/tests/test_cross_agent_finding_matcher.py`](../backend/tests/test_cross_agent_finding_matcher.py) |
 | EventBus 实时推送、慢消费者有界缓冲溢出重同步与 `Last-Event-ID` | `backend/tests/test_p4_event_bus.py` |
 | 跨进程 SQLite `task_leases` 保护并发会话与孤儿 worktree 清理 | `backend/tests/test_cross_process_task_lease.py` |
 | PR 历史不污染本地增量，完整重审与 SDK 契约 | `backend/tests/test_sdk_and_db.py` |

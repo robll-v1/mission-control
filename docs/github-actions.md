@@ -7,16 +7,20 @@ runs for pull requests from branches in the same repository, where GitHub can
 provide the secret and write permissions to the job.
 
 Use `--ci-output PATH` to choose another workflow path. Pass `--force` to
-replace an existing file. The generated workflow pins the v0.6.0 reusable
-action and `agent-mission-control` PyPI package.
+replace an existing file. By default, the generated workflow references
+`robll-v1/mission-control@main` and `version: 'latest'` so it works out of the
+box today; once `v0.6.0` is tagged and published on PyPI, pin both
+`uses: robll-v1/mission-control@v0.6.0` (or a full commit SHA) and
+`version: '0.6.0'` for reproducible CI runs.
 
 ## Reusable action
 
-Use `robll-v1/mission-control@v0.6.0` after checking out the repository with
-full history (`fetch-depth: 0`). The composite action installs
-`agent-mission-control` from PyPI and installs Codex CLI when `backend: codex`
-is selected and missing from the runner, authenticating Codex via
-`OPENAI_API_KEY` when provided. For another backend or a blind review jury,
+Use `robll-v1/mission-control@main` with `version: 'latest'` after checking out
+the repository with full history (`fetch-depth: 0`), and pin `@v0.6.0` /
+`version: '0.6.0'` once `v0.6.0` is tagged and published on PyPI. The composite
+action installs `agent-mission-control` from PyPI and installs Codex CLI when
+`backend: codex` is selected and missing from the runner, authenticating Codex
+via `OPENAI_API_KEY` when provided. For another backend or a blind review jury,
 install and authenticate the required agent CLIs before calling the action.
 Jury mode requires two distinct supported CLIs.
 
@@ -26,11 +30,11 @@ steps:
     with:
       fetch-depth: 0
       persist-credentials: false
-  - uses: robll-v1/mission-control@v0.6.0
+  - uses: robll-v1/mission-control@main # Pin @v0.6.0 (or a commit SHA) once v0.6.0 is tagged
     id: amc
     continue-on-error: true
     with:
-      version: '0.6.0'
+      version: 'latest' # Pin '0.6.0' once v0.6.0 is published on PyPI
       backend: codex
       format: sarif
       post-comment: 'true'
@@ -78,6 +82,14 @@ Outputs:
   review errors.
 
 Outside a `pull_request` event, the action reviews local changes in the checkout.
+
+### Untrusted PR backend safety gate
+
+For `pull_request` reviews, AMC enforces its untrusted-PR safety gate by default:
+
+- **Allowed by default**: `codex` (OS `--sandbox read-only`, project config disabled on untrusted repos), `claude-code` (read-only tool lockdown via `--permission-mode dontAsk`, `--tools Read,Grep,Glob`, `--allowedTools Read,Grep,Glob`, `--disallowedTools Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch` plus `--setting-sources user --strict-mcp-config --disable-slash-commands`), and `direct_api` (pure HTTP, zero local subprocess execution).
+- **Blocked by default**: `opencode` (`OPENCODE_DISABLE_PROJECT_CONFIG=true`, no OS sandbox) and `copilot` (`--deny-tool=shell --deny-tool=write`, cannot guarantee disabling all project-level configs across versions) are refused on untrusted PRs unless explicitly opted in via `--allow-unsafe-pr-backend` (or `AMC_ALLOW_UNSAFE_PR_BACKEND=1`).
+- Every CLI subprocess runs with a scrubbed environment that strips unrelated host cloud/DB/package tokens, cross-provider LLM keys, and loader/shell/git injection variables; PATH shims remain a secondary defense-in-depth guardrail only, not an OS sandbox. See [Supported agents](../README.md#supported-agents) for the full matrix.
 
 ## Severity gates & suppressions (`--fail-on`, `--fail-on-new`, `.amcignore`)
 

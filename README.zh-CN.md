@@ -62,7 +62,7 @@ uvx agent-mission-control review --backend codex --reasoning high --format json 
 ```bash
 pipx install agent-mission-control   # 或：pip install agent-mission-control
 amc review --exit-code               # 审查本地未提交改动（或直接传入 GitHub PR URL）
-amc doctor                           # 不调用大模型的静态探针，检查本机 CLI 与推理档位
+amc doctor                           # 不调用大模型的静态探针，检查本机 CLI、推理档位与隔离级别
 ```
 
 <details>
@@ -255,6 +255,8 @@ validation:
 | **Windows 安全** | 白名单编辑器名（`code`）在 Windows 上会解析为 `code.cmd`，导致 `cmd.exe` 解析来自仓库的文件名。 | Windows 强制要求绝对路径原生 `.exe`，macOS 强制 `open -t`，全平台 `shell=False`。 |
 | **状态诚实** | 运行进度条把所有后端都标成「只读沙箱」，而实际仅 Codex 启用了 `--sandbox read-only`。 | 仅当当前轮后端为 Codex 时展示沙箱标识，并在准备阶段记录真实待启动配置。 |
 
+*说明*：以上是 Mission Control 自身开发过程中的真实自举案例，而非面向任意仓库的统计级误报率/召回率基准测试。如需可复现的离线跨 Agent、跨语言及纯中文（零 ASCII 标识符）问题匹配与双模型盲审共识基准套件，请参阅 [`backend/tests/test_cross_agent_finding_matcher.py`](backend/tests/test_cross_agent_finding_matcher.py)。
+
 ---
 
 ## 工作台预览
@@ -272,14 +274,15 @@ validation:
 
 ## 支持的 Agent
 
-| Agent | CLI | 模型发现来源 | 推理强度（Reasoning） | 只读沙箱 |
+| Agent | 入口 / CLI | 模型发现与推理强度（Reasoning） | 隔离机制与环境加固 | 非信任 PR 默认策略 |
 |---|---|---|---|---|
-| **Codex CLI** | `codex` | 本机 `~/.codex/models_cache.json` / 配置 | 按模型读取档位（`-c model_reasoning_effort=...`） | 支持（`--sandbox read-only`） |
-| **Claude Code** | `claude` | 本机 CLI / 配置 | 从 `claude --help` 解析（`--effort ...`） | 否（仅 PATH 护栏） |
-| **OpenCode** | `opencode` | 本机 CLI / catalog 缓存 | 兼容历史 `provider/model#variant` 别名 | 否（仅 PATH 护栏） |
-| **Copilot CLI** | `gh copilot` | Agent 默认 / 配置 | CLI 未暴露该参数 | 否（仅 PATH 护栏） |
+| **Codex CLI** (`codex`) | `codex` | 本机 `~/.codex/models_cache.json` / 配置；按模型传 `-c model_reasoning_effort=...` | OS 级只读沙箱（`--sandbox read-only`），非信任仓库禁用项目配置，子进程环境变量脱敏 | **默认放行**（安全） |
+| **Claude Code** (`claude-code`) | `claude` | 本机 CLI / 配置；从 `claude --help` 解析 `--effort ...` | 只读工具锁定（`--permission-mode dontAsk`、`--tools Read,Grep,Glob`、`--allowedTools Read,Grep,Glob`、`--disallowedTools Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch`），禁用项目配置/Hook/MCP/斜杠命令（`--setting-sources user --strict-mcp-config --disable-slash-commands`），子进程环境变量脱敏（不启用跳过权限校验模式） | **默认放行**（安全） |
+| **OpenCode** (`opencode`) | `opencode` | 本机 CLI / catalog 缓存；兼容历史 `provider/model#variant` 别名 | `OPENCODE_DISABLE_PROJECT_CONFIG=true` + 子进程环境变量脱敏；无 OS 沙箱 | **默认拦截**（需显式 `--allow-unsafe-pr-backend`） |
+| **Copilot CLI** (`copilot`) | `gh copilot` | Agent 默认 / 配置；CLI 未暴露推理强度参数 | `--deny-tool=shell --deny-tool=write`（绝不启用全工具自动放行）+ 子进程环境变量脱敏；无法跨版本保证禁用全部项目级配置 | **默认拦截**（需显式 `--allow-unsafe-pr-backend`） |
+| **Direct API** (`direct_api`) | 纯 HTTP（`backend.direct_api`） | 配置文件指定端点与模型（`responses` 或 `chat` SSE） | 纯 HTTP 调用，零本地子进程执行 | **默认放行**（安全） |
 
-推理强度默认始终为 **`Model default`**（`null`，不向 CLI 传参）；切换 Agent 时不会把上一个 Agent 的模型或档位串给下一个 Agent。
+推理强度默认始终为 **`Model default`**（`null`，不向 CLI 传参）；切换 Agent 时不会把上一个 Agent 的模型或档位串给下一个 Agent。本地未提交改动（`local_diff`）仍可在所有后端正常运行；针对远端 GitHub PR 审查默认启用上述非信任 PR 安全门禁，仅在显式传入 `--allow-unsafe-pr-backend`（或设置 `AMC_ALLOW_UNSAFE_PR_BACKEND=1`）时允许未达隔离标准的后端。可执行 `amc doctor` 查看各已安装适配器的隔离级别与非信任 PR 安全状态。
 
 ---
 
@@ -301,7 +304,8 @@ validation:
 ## 明确边界
 
 - **列出模型不等于账号一定可调用**：模型与推理档位来自本机缓存、帮助信息或配置文件，只有真实调用才能验证账号权限与额度。
-- **PATH shim 是护栏而非系统沙箱**：目前仅 Codex CLI 启用 `--sandbox read-only`，界面也仅在当前轮使用 Codex 时展示沙箱标签。
+- **各后端隔离层级不同，且 PATH shim 绝非系统沙箱**：仅 **Codex CLI** 运行在 OS 级只读沙箱中（`--sandbox read-only`，非信任仓库禁用项目配置）；**Claude Code** 通过只读工具锁定（`--permission-mode dontAsk`、`--tools Read,Grep,Glob`、`--allowedTools Read,Grep,Glob`、`--disallowedTools Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch`）并禁用项目配置/Hook/MCP/斜杠命令（`--setting-sources user --strict-mcp-config --disable-slash-commands`，不启用跳过权限校验模式）实现隔离；**Direct API** 为纯 HTTP 调用、零本地子进程执行。**OpenCode**（`OPENCODE_DISABLE_PROJECT_CONFIG=true`，无 OS 沙箱）与 **Copilot CLI**（`--deny-tool=shell --deny-tool=write`，无法跨版本保证禁用全部项目级配置）在非信任 GitHub PR 上跨 CLI、Web、MCP、冷证伪与双模型盲审**默认拦截**，除非显式通过 `--allow-unsafe-pr-backend` / `AMC_ALLOW_UNSAFE_PR_BACKEND=1` 放行。PATH shim（`backend/agent_mission_control/core/command_guard.py`）仅作为次级纵深防御护栏，**不是**安全沙箱（界面也仅在当前轮使用 Codex 时展示沙箱标签）。
+- **子进程环境变量脱敏**：启动任意审查 CLI 子进程前，Mission Control 会剥离无关宿主令牌与云/数据库/包仓库密钥（`AWS_*`、`AZURE_*`、`GOOGLE_APPLICATION_CREDENTIALS`、`NPM_TOKEN`、`PYPI_API_TOKEN`、`DATABASE_URL`、`REDIS_URL`、`STRIPE_*`、`SLACK_*`、跨供应商 LLM 密钥以及非 Copilot 场景下的 `GITHUB_TOKEN`/`GH_TOKEN`）和加载器/Shell/Git 注入变量（`LD_PRELOAD`、`LD_LIBRARY_PATH`、`DYLD_INSERT_LIBRARIES`、`NODE_OPTIONS`、`PYTHONSTARTUP`、`PYTHONPATH`、`BASH_ENV`、`ENV`、`ZDOTDIR`、`GIT_SSH_COMMAND`、`GIT_ASKPASS`、`SSH_ASKPASS`、`GIT_CONFIG_PARAMETERS`、`GIT_CONFIG_COUNT`），仅保留运行必需路径、代理/SSL 证书配置及当前后端自身鉴权变量。
 - **未再提及不等于已修复**：后续轮次未再报出的问题只记为 `Unverified`（或在对应位置代码发生变动时标为 `Likely fixed`），系统绝不会自动标为 `Resolved`。
 - **子模块未提交改动显式标为未覆盖**：父仓库快照仅覆盖父仓库内的已暂存、未暂存与未跟踪文件；若检测到 git submodule 内有未提交改动，会在 CLI、JSON、SARIF、MCP 与 Web 工作台横幅中显式标出 `uncovered_submodules`，提示先在子模块内提交或直接针对子模块路径审查。
 - **跨进程 SQLite 租约保护共享状态**：Web、MCP、CLI 与 SDK 进程通过 SQLite 任务租约协同，确保并发会话或服务重启恢复时不会误中断进行中的审查，也不会误删其他进程的隔离 worktree。
