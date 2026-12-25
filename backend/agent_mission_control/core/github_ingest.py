@@ -10,7 +10,64 @@ from dataclasses import dataclass
 from typing import Any
 
 
-PULL_REQUEST_URL_RE = re.compile(r'^https?://github\.com/([^/]+)/([^/]+)/pull/(\d+)(?:[/?#].*)?$', re.IGNORECASE)
+PULL_REQUEST_URL_RE = re.compile(
+    r'^https://github\.com/'
+    r'([A-Za-z0-9](?:[A-Za-z0-9._-]{0,99}))/'
+    r'([A-Za-z0-9](?:[A-Za-z0-9._-]{0,99}))/'
+    r'pull/([1-9]\d{0,9})'
+    r'(?:/(?:files|commits|checks|changes))?/?'
+    r'(?:\?[^#\s]*)?(?:#[^\s]*)?$',
+    re.IGNORECASE,
+)
+_MAX_PR_URL_LEN = 2048
+_MAX_GITHUB_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB
+_MAX_ERROR_BODY_BYTES = 4096
+_DEFAULT_URLOPEN = urllib.request.urlopen
+
+
+class _SameOriginHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse cross-host or HTTP-downgrade redirects so auth tokens are never leaked."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        src = urllib.parse.urlparse(req.full_url)
+        dst = urllib.parse.urlparse(urllib.parse.urljoin(req.full_url, newurl))
+        if dst.scheme != 'https' or dst.netloc.lower() != src.netloc.lower():
+            raise urllib.error.URLError(f'refusing cross-origin redirect to {dst.scheme}://{dst.netloc}')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_SAFE_OPENER = urllib.request.build_opener(_SameOriginHttpsRedirectHandler)
+
+
+def _urlopen(request: urllib.request.Request, *, timeout: int = 20):
+    if urllib.request.urlopen is _DEFAULT_URLOPEN:
+        return _SAFE_OPENER.open(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
+def _read_bounded(stream: Any, max_bytes: int) -> bytes:
+    try:
+        raw = stream.read(max_bytes + 1)
+    except TypeError:
+        raw = stream.read()
+    if len(raw) > max_bytes:
+        raise RuntimeError('GitHub API response exceeded maximum allowed size')
+    return raw
+
+
+def _parse_pr_url(value: str) -> tuple[str, str, int] | None:
+    raw = (value or '').strip()
+    if not raw or len(raw) > _MAX_PR_URL_LEN:
+        return None
+    if '\x00' in raw or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return None
+    match = PULL_REQUEST_URL_RE.match(raw)
+    if not match:
+        return None
+    owner, repo, pr_no_str = match.groups()
+    if '..' in owner or '..' in repo:
+        return None
+    return owner, repo, int(pr_no_str)
 
 
 @dataclass
@@ -124,15 +181,14 @@ class GitHubPullRequestPayload:
 
 
 def is_github_pr_url(value: str) -> bool:
-    return bool(PULL_REQUEST_URL_RE.match((value or '').strip()))
+    return _parse_pr_url(value) is not None
 
 
 def fetch_pull_request(pr_url: str, *, token: str | None = None, max_items: int = 20, max_files: int = 3000) -> GitHubPullRequestPayload:
-    match = PULL_REQUEST_URL_RE.match(pr_url.strip())
-    if not match:
+    parsed = _parse_pr_url(pr_url)
+    if not parsed:
         raise ValueError('unsupported GitHub pull request URL')
-    owner, repo, pr_no_str = match.groups()
-    pr_number = int(pr_no_str)
+    owner, repo, pr_number = parsed
     auth_token = token or os.getenv('GITHUB_TOKEN') or os.getenv('GH_TOKEN') or ''
     pr_api = f'https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}'
     issue_comments_api = f'https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}/comments'
@@ -171,10 +227,13 @@ def fetch_pull_request(pr_url: str, *, token: str | None = None, max_items: int 
 def _get_json(url: str, *, token: str = '') -> dict[str, Any]:
     request = urllib.request.Request(url, headers=_headers(token))
     try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            return json.loads(response.read().decode())
+        with _urlopen(request, timeout=20) as response:
+            return json.loads(_read_bounded(response, _MAX_GITHUB_RESPONSE_BYTES).decode('utf-8', errors='replace'))
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode(errors='ignore')
+        try:
+            body = exc.read(_MAX_ERROR_BODY_BYTES).decode('utf-8', errors='ignore')
+        except TypeError:
+            body = exc.read().decode('utf-8', errors='ignore')
         raise RuntimeError(f'GitHub API request failed ({exc.code}): {body[:300]}') from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f'GitHub API request failed: {exc.reason}') from exc
@@ -204,11 +263,14 @@ def _get_json_list(url: str, *, token: str = '', limit: int = 20, return_truncat
             page_url = next_url
         request = urllib.request.Request(page_url, headers=_headers(token))
         try:
-            with urllib.request.urlopen(request, timeout=20) as response:
-                data = json.loads(response.read().decode())
+            with _urlopen(request, timeout=20) as response:
+                data = json.loads(_read_bounded(response, _MAX_GITHUB_RESPONSE_BYTES).decode('utf-8', errors='replace'))
                 link = response.headers.get('Link', '')
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode(errors='ignore')
+            try:
+                body = exc.read(_MAX_ERROR_BODY_BYTES).decode('utf-8', errors='ignore')
+            except TypeError:
+                body = exc.read().decode('utf-8', errors='ignore')
             raise RuntimeError(f'GitHub list request failed ({exc.code}): {body[:300]}') from exc
         except urllib.error.URLError as exc:
             raise RuntimeError(f'GitHub list request failed: {exc.reason}') from exc

@@ -1,18 +1,57 @@
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Callable
 
 from agent_mission_control.core.models import Task
 from agent_mission_control.core.proc import run_git
 
 
-GITHUB_REMOTE_RE = re.compile(r'github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$')
+GITHUB_REMOTE_RE = re.compile(
+    r'^(?:https?://(?:[^/@\s]+@)?|ssh://(?:[^/@\s]+@)?|git@)github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$',
+    re.IGNORECASE,
+)
+_SAFE_GIT_FLAGS = (
+    '-c', 'core.fsmonitor=false',
+    '-c', 'core.hooksPath=',
+    '-c', 'diff.external=',
+    '--no-optional-locks',
+)
 _CLEANUP_RETRY_DELAYS = (0.2, 0.5)
 _sleep = time.sleep
+
+
+def _validate_git_arg(value: str, label: str) -> str:
+    cleaned = (value or '').strip()
+    if (
+        not cleaned
+        or len(cleaned) > 512
+        or cleaned.startswith('-')
+        or '\x00' in cleaned
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+    ):
+        raise ValueError(f'invalid git {label}: {value!r}')
+    return cleaned
+
+
+def _validate_worktree_segment(segment: str) -> str:
+    if (
+        not isinstance(segment, str)
+        or not segment
+        or len(segment) > 256
+        or segment in ('.', '..')
+        or '/' in segment
+        or '\\' in segment
+        or '\x00' in segment
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in segment)
+        or PureWindowsPath(segment).drive
+    ):
+        raise ValueError(f'invalid worktree task id: {segment!r}')
+    return segment
 
 
 class WorktreeManager:
@@ -24,12 +63,14 @@ class WorktreeManager:
         self.worktrees_root.mkdir(parents=True, exist_ok=True)
 
     def ensure_worktree(self, task: Task) -> tuple[str, str, str]:
-        branch_name = task.branch_name or f'review/{task.id}'
+        branch_name = _validate_git_arg(task.branch_name or f'review/{task.id}', 'branch name')
         worktree_path = self._resolve_worktree_path(task)
         revision = self._resolve_revision(task)
-        if worktree_path.exists():
+        if worktree_path.exists() or worktree_path.is_symlink():
+            if worktree_path.is_symlink():
+                raise RuntimeError('refusing symlinked git worktree path')
             current_revision = self._rev_parse(str(worktree_path), 'HEAD')
-            if current_revision != revision:
+            if not current_revision or current_revision != revision:
                 cleanup = self.cleanup_worktree(task)
                 if cleanup.get('exists_after'):
                     errors = '; '.join(cleanup.get('errors') or [])
@@ -61,13 +102,13 @@ class WorktreeManager:
         is_protected: Callable[[str, str], bool] | None = None,
     ) -> list[dict[str, object]]:
         root = self._worktrees_root_for_repo(repo_path)
-        if not root.exists():
+        if root.is_symlink() or not root.exists():
             return []
         known = known_task_ids or set()
         active = active_task_ids or set()
         results: list[dict[str, object]] = []
         for child in sorted(root.iterdir()):
-            if not child.is_dir() or child.name in known:
+            if child.is_symlink() or not child.is_dir() or child.name in known:
                 continue
             # Never prune ephemeral blind-jury (`<task_id>-jury-...`) or
             # verification (`<task_id>-verify-...`) worktrees belonging to an
@@ -105,7 +146,8 @@ class WorktreeManager:
             if worktree_path.is_absolute():
                 return worktree_path
             return (Path(task.repo_path) / worktree_path).resolve()
-        return self._worktrees_root_for_repo(task.repo_path) / task.id
+        safe_id = _validate_worktree_segment(task.id)
+        return self._worktrees_root_for_repo(task.repo_path) / safe_id
 
     def _worktrees_root_for_repo(self, repo_path: str) -> Path:
         root = self.worktrees_root
@@ -123,22 +165,18 @@ class WorktreeManager:
     ) -> dict[str, object]:
         errors: list[str] = []
         removed = False
-        if worktree_path.exists():
-            result = self._run_git(
-                repo_path,
-                ['worktree', 'remove', '--force', str(worktree_path)],
-                timeout=120,
-            )
+        if worktree_path.is_symlink():
+            errors.append('refusing to remove symlinked worktree path')
+        elif worktree_path.exists():
+            # Pass double `--force` so locked worktrees are cleanly removed too.
+            remove_args = ['worktree', 'remove', '--force', '--force', '--', str(worktree_path)]
+            result = self._run_git(repo_path, remove_args, timeout=120)
             # Bounded backoff retry for transient file locks (notably Windows AV/handles).
             for delay in _CLEANUP_RETRY_DELAYS:
                 if result.returncode == 0 or not worktree_path.exists():
                     break
                 _sleep(delay)
-                result = self._run_git(
-                    repo_path,
-                    ['worktree', 'remove', '--force', str(worktree_path)],
-                    timeout=120,
-                )
+                result = self._run_git(repo_path, remove_args, timeout=120)
             if result.returncode != 0 and worktree_path.exists():
                 errors.append(result.stderr.strip() or 'failed to remove git worktree')
             removed = not worktree_path.exists()
@@ -164,16 +202,15 @@ class WorktreeManager:
         }
 
     def _delete_branch(self, repo_path: str, branch_name: str, errors: list[str]) -> bool:
-        listed = self._run_git(repo_path, ['branch', '--list', branch_name], timeout=30)
-        if listed.returncode != 0:
-            stderr = listed.stderr.strip()
-            if stderr:
-                errors.append(stderr)
+        try:
+            safe_branch = _validate_git_arg(branch_name, 'branch name')
+        except ValueError as exc:
+            errors.append(str(exc))
             return False
-        if not listed.stdout.strip():
+        if not self._branch_exists(repo_path, safe_branch):
             return False
 
-        deleted = self._run_git(repo_path, ['branch', '-D', branch_name], timeout=30)
+        deleted = self._run_git(repo_path, ['branch', '-D', '--', safe_branch], timeout=30)
         if deleted.returncode != 0:
             stderr = deleted.stderr.strip()
             if stderr:
@@ -187,73 +224,127 @@ class WorktreeManager:
 
     @staticmethod
     def _run_git(repo_path: str, args: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
-        return run_git(repo_path, args, timeout=timeout)
+        return run_git(repo_path, [*_SAFE_GIT_FLAGS, *args], timeout=timeout)
 
     def _resolve_revision(self, task: Task) -> str:
         if task.pr_head_sha:
-            if self._commit_exists(task.repo_path, task.pr_head_sha):
-                return task.pr_head_sha
-            if self._fetch_pull_request_head(task) and self._commit_exists(task.repo_path, task.pr_head_sha):
-                return task.pr_head_sha
-            short_sha = task.pr_head_sha[:12]
+            pr_sha = _validate_git_arg(task.pr_head_sha, 'PR head revision')
+            if self._commit_exists(task.repo_path, pr_sha):
+                return self._rev_parse(task.repo_path, f'{pr_sha}^{{commit}}') or pr_sha
+            if self._fetch_pull_request_head(task) and self._commit_exists(task.repo_path, pr_sha):
+                return self._rev_parse(task.repo_path, f'{pr_sha}^{{commit}}') or pr_sha
+            short_sha = pr_sha[:12]
             raise RuntimeError(
                 f'latest PR commit is not available locally: {short_sha}. '
                 'Fetch the PR into the target repository or run the review from the repo you used to push the change.'
             )
         if task.source_type == 'local_diff' and task.local_snapshot_sha:
-            if self._commit_exists(task.repo_path, task.local_snapshot_sha):
-                return task.local_snapshot_sha
+            snap_sha = _validate_git_arg(task.local_snapshot_sha, 'snapshot revision')
+            if self._commit_exists(task.repo_path, snap_sha):
+                return self._rev_parse(task.repo_path, f'{snap_sha}^{{commit}}') or snap_sha
             raise RuntimeError('captured local review snapshot is no longer available')
-        return 'HEAD'
+        head_sha = self._rev_parse(task.repo_path, 'HEAD^{commit}')
+        if not head_sha:
+            raise RuntimeError('repository has no commits yet (unborn HEAD)')
+        return head_sha
 
     @staticmethod
     def _commit_exists(repo_path: str, revision: str) -> bool:
-        result = WorktreeManager._run_git(repo_path, ['cat-file', '-e', f'{revision}^{{commit}}'], timeout=20)
+        try:
+            safe_rev = _validate_git_arg(revision, 'revision')
+        except ValueError:
+            return False
+        result = WorktreeManager._run_git(repo_path, ['cat-file', '-e', f'{safe_rev}^{{commit}}'], timeout=20)
         return result.returncode == 0
 
     @staticmethod
     def _rev_parse(repo_path: str, revision: str) -> str:
-        result = WorktreeManager._run_git(repo_path, ['rev-parse', revision], timeout=20)
+        try:
+            safe_rev = _validate_git_arg(revision, 'revision')
+        except ValueError:
+            return ''
+        result = WorktreeManager._run_git(
+            repo_path, ['rev-parse', '--verify', '--quiet', '--end-of-options', safe_rev], timeout=20,
+        )
         if result.returncode != 0:
             return ''
         return result.stdout.strip()
 
     def _create_worktree(self, repo_path: str, branch_name: str, worktree_path: Path, revision: str) -> None:
-        if self._branch_exists(repo_path, branch_name):
-            update = self._run_git(repo_path, ['branch', '-f', branch_name, revision], timeout=60)
-            if update.returncode != 0:
-                raise RuntimeError(update.stderr.strip() or 'failed to update review branch to latest revision')
-            result = self._run_git(repo_path, ['worktree', 'add', str(worktree_path), branch_name], timeout=120)
-        else:
-            result = self._run_git(
-                repo_path,
-                ['worktree', 'add', '-b', branch_name, str(worktree_path), revision],
-                timeout=120,
-            )
-        if result.returncode != 0:
-            raise RuntimeError(result.stderr.strip() or 'failed to create git worktree')
+        safe_branch = _validate_git_arg(branch_name, 'branch name')
+        safe_rev = _validate_git_arg(revision, 'revision')
+        branch_existed = self._branch_exists(repo_path, safe_branch)
+        try:
+            if branch_existed:
+                update = self._run_git(repo_path, ['branch', '-f', '--', safe_branch, safe_rev], timeout=60)
+                if update.returncode != 0:
+                    raise RuntimeError(update.stderr.strip() or 'failed to update review branch to latest revision')
+                result = self._run_git(
+                    repo_path,
+                    ['worktree', 'add', '--', str(worktree_path), safe_branch],
+                    timeout=120,
+                )
+            else:
+                result = self._run_git(
+                    repo_path,
+                    ['worktree', 'add', '-b', safe_branch, '--', str(worktree_path), safe_rev],
+                    timeout=120,
+                )
+            if result.returncode != 0:
+                raise RuntimeError(result.stderr.strip() or 'failed to create git worktree')
+        except BaseException:
+            # Best-effort cleanup of any partial worktree or newly-created branch.
+            try:
+                if worktree_path.exists() and not worktree_path.is_symlink():
+                    rm = self._run_git(
+                        repo_path,
+                        ['worktree', 'remove', '--force', '--force', '--', str(worktree_path)],
+                        timeout=60,
+                    )
+                    if rm.returncode != 0 and worktree_path.exists():
+                        try:
+                            worktree_path.resolve().relative_to(self._worktrees_root_for_repo(repo_path).resolve())
+                            shutil.rmtree(worktree_path, ignore_errors=True)
+                        except (OSError, ValueError):
+                            pass
+                self._run_git(repo_path, ['worktree', 'prune'], timeout=30)
+                if not branch_existed and self._branch_exists(repo_path, safe_branch):
+                    self._run_git(repo_path, ['branch', '-D', '--', safe_branch], timeout=30)
+            except Exception:
+                pass
+            raise
 
     @staticmethod
     def _branch_exists(repo_path: str, branch_name: str) -> bool:
-        result = WorktreeManager._run_git(repo_path, ['branch', '--list', branch_name], timeout=20)
-        return result.returncode == 0 and bool(result.stdout.strip())
+        try:
+            safe_branch = _validate_git_arg(branch_name, 'branch name')
+        except ValueError:
+            return False
+        result = WorktreeManager._run_git(
+            repo_path, ['show-ref', '--verify', '--quiet', f'refs/heads/{safe_branch}'], timeout=20,
+        )
+        return result.returncode == 0
 
     def _fetch_pull_request_head(self, task: Task) -> bool:
-        if not task.pr_number:
+        if not task.pr_number or isinstance(task.pr_number, bool) or int(task.pr_number) < 1:
             return False
         remote = self._matching_remote(task.repo_path, task.pr_owner, task.pr_repo)
         if not remote:
             return False
-        local_ref = f'refs/amc/pr/{task.pr_number}'
+        try:
+            safe_remote = _validate_git_arg(remote, 'remote name')
+        except ValueError:
+            return False
+        local_ref = f'refs/amc/pr/{int(task.pr_number)}'
         result = self._run_git(
             task.repo_path,
-            ['fetch', '--no-tags', '--force', remote, f'refs/pull/{task.pr_number}/head:{local_ref}'],
+            ['fetch', '--no-tags', '--force', '--', safe_remote, f'refs/pull/{int(task.pr_number)}/head:{local_ref}'],
             timeout=180,
         )
         return result.returncode == 0
 
     def _matching_remote(self, repo_path: str, owner: str | None, repo: str | None) -> str | None:
-        remotes = self._remote_names(repo_path)
+        remotes = [r for r in self._remote_names(repo_path) if r and not r.startswith('-')]
         if not remotes:
             return None
         if owner and repo:
@@ -274,14 +365,18 @@ class WorktreeManager:
 
     @staticmethod
     def _remote_url(repo_path: str, remote: str) -> str:
-        result = WorktreeManager._run_git(repo_path, ['config', '--get', f'remote.{remote}.url'], timeout=20)
+        try:
+            safe_remote = _validate_git_arg(remote, 'remote name')
+        except ValueError:
+            return ''
+        result = WorktreeManager._run_git(repo_path, ['config', '--get', '--', f'remote.{safe_remote}.url'], timeout=20)
         if result.returncode != 0:
             return ''
         return result.stdout.strip()
 
     @staticmethod
     def _matches_github_repo(remote_url: str, owner: str, repo: str) -> bool:
-        match = GITHUB_REMOTE_RE.search(remote_url.strip())
+        match = GITHUB_REMOTE_RE.match(remote_url.strip())
         if not match:
             return False
         remote_owner, remote_repo = match.groups()
@@ -289,12 +384,20 @@ class WorktreeManager:
 
     @staticmethod
     def get_diff(worktree_path: str) -> str:
-        result = WorktreeManager._run_git(worktree_path, ['diff'], timeout=120)
+        result = WorktreeManager._run_git(
+            worktree_path,
+            ['-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--'],
+            timeout=120,
+        )
         return result.stdout
 
     @staticmethod
     def get_changed_files(worktree_path: str) -> list[str]:
-        result = WorktreeManager._run_git(worktree_path, ['diff', '--name-only'], timeout=120)
+        result = WorktreeManager._run_git(
+            worktree_path,
+            ['-c', 'core.quotepath=false', 'diff', '--name-only', '-z', '--'],
+            timeout=120,
+        )
         if result.returncode != 0:
             return []
-        return [line for line in result.stdout.splitlines() if line.strip()]
+        return [path for path in result.stdout.split('\0') if path]

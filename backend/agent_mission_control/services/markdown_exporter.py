@@ -1,16 +1,42 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import re
 from typing import Any
+
+_HTML_TAG_RE = re.compile(
+    r'<(/?)(script|iframe|object|embed|svg|img|style|form|input|button|textarea|select|'
+    r'link|meta|base|details|summary|table|tr|td|th|thead|tbody|a|div|span|p|br|hr|'
+    r'h[1-6]|pre|code|blockquote|video|audio|source|marquee|math|noscript)\b',
+    re.IGNORECASE,
+)
 
 
 def _get(obj: Any, name: str, default: Any = None) -> Any:
     return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
 
 
+_EXTRA_LINEBREAK_RE = re.compile(r'[\x0b\x0c\x1c-\x1e\u0085\u2028\u2029]')
+
+
 def _clean(value: Any) -> str:
-    text = str(value if value is not None else '')
-    return text.replace('\r\n', '\n').replace('\r', '\n').replace('\n', '<br>').replace('|', '\\|').strip()
+    text = str(value if value is not None else '').replace('\x00', '')
+    text = text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+    # Double any backslashes immediately preceding `|` so `a\|b` cannot turn
+    # into `a\\|b` (which would leave `|` unescaped and break Markdown tables).
+    text = re.sub(r'\\+(?=\|)', lambda m: m.group(0) * 2, text)
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+    text = _EXTRA_LINEBREAK_RE.sub('\n', text)
+    return text.replace('\n', '<br>').replace('|', '\\|').strip()
+
+
+def _clean_block(value: Any) -> str:
+    """Sanitize multi-line prose blocks against raw HTML/details/comment breakout."""
+    text = str(value if value is not None else '').replace('\x00', '')
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+    text = text.replace('<!--', '&lt;!--').replace('-->', '--&gt;')
+    text = _HTML_TAG_RE.sub(r'&lt;\1\2', text)
+    return text
 
 
 def _enum(value: Any) -> str:
@@ -45,7 +71,7 @@ def task_to_markdown(task, *, findings, attestations=None, runs=None) -> str:
     closed_statuses = {'resolved', 'dismissed'}
     open_count = sum(_enum(_get(f, 'status')).lower() in open_statuses for f in findings)
     closed_count = sum(_enum(_get(f, 'status')).lower() in closed_statuses for f in findings)
-    lines = [f'## Mission Control Review — {verdict}', '',
+    lines = [f'## Mission Control Review — {_clean(verdict)}', '',
              f"Task ID: {_clean(_get(task, 'id', ''))} | Source/Repo: {_clean(source)} | "
              f"Backend/Model: {_clean(backend)}{('/' + _clean(model)) if model else ''} | "
              f"Rounds: {len(runs)} | Findings: {len(findings)} (Open: {open_count}, Closed: {closed_count})"]
@@ -102,5 +128,5 @@ def task_to_markdown(task, *, findings, attestations=None, runs=None) -> str:
                           f"{_clean(detail or _get(finding, 'title', ''))}"])
 
     summary = _get(result, 'summary', '') if result is not None else ''
-    lines.extend(['', '### Summary', '', str(summary or 'No summary is available.')])
+    lines.extend(['', '### Summary', '', _clean_block(summary or 'No summary is available.')])
     return '\n'.join(lines).rstrip() + '\n'

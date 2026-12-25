@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from agent_mission_control.core.config import _load_yaml_file, load_global_config
+from agent_mission_control.core.config import load_global_config, load_repo_yaml_file
 
 
 @dataclass(frozen=True)
@@ -30,7 +30,9 @@ BUILTIN_PRESETS: dict[str, ReviewPreset] = {
 def _paths(value: Any) -> tuple[str, ...] | None:
     if value is None:
         return ()
-    if not isinstance(value, (list, tuple)) or any(not isinstance(item, str) or not item.strip() for item in value):
+    if not isinstance(value, (list, tuple)) or any(
+        not isinstance(item, str) or not item.strip() or '\x00' in item for item in value
+    ):
         return None
     return tuple(item.strip() for item in value)
 
@@ -78,17 +80,15 @@ def load_presets(repo_path: str | None = None) -> dict[str, ReviewPreset]:
         )
 
     if repo_path:
-        repo_cfg_path = Path(repo_path) / '.amc.yaml'
-        if repo_cfg_path.exists():
-            repo_cfg = _load_yaml_file(repo_cfg_path)
-            repo_review = repo_cfg.get('review') if isinstance(repo_cfg, dict) else None
-            if isinstance(repo_review, dict):
-                _merge_preset_entries(
-                    presets,
-                    repo_review.get('presets'),
-                    source='repo',
-                    allow_builtin_override=False,
-                )
+        repo_cfg = load_repo_yaml_file(repo_path)
+        repo_review = repo_cfg.get('review') if isinstance(repo_cfg, dict) else None
+        if isinstance(repo_review, dict):
+            _merge_preset_entries(
+                presets,
+                repo_review.get('presets'),
+                source='repo',
+                allow_builtin_override=False,
+            )
     return presets
 
 

@@ -32,6 +32,21 @@ def get_blind_jury() -> BlindJuryService:
 router = APIRouter(prefix='/api/tasks', tags=['control'])
 
 
+_MAX_SHORT_OPT_LEN = 256
+_MAX_NOTE_LEN = 32_768
+_MAX_PROMPT_LEN = 65_536
+_MAX_FINDING_IDS = 500
+_MAX_JURY_BACKENDS = 20
+
+
+def _validate_short_opt(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if len(value) > _MAX_SHORT_OPT_LEN or '\x00' in value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError('invalid option value')
+    return value
+
+
 class StartTaskRequest(BaseModel):
     review_note: str | None = None
     review_focus: str | None = None
@@ -46,6 +61,29 @@ class StartTaskRequest(BaseModel):
     @classmethod
     def _validate_language(cls, value: str | None) -> str:
         return normalize_review_language(value, strict=True)
+
+    @field_validator('backend', 'agent', 'model', 'reasoning')
+    @classmethod
+    def _validate_short_fields(cls, value: str | None) -> str | None:
+        return _validate_short_opt(value)
+
+    @field_validator('review_note', 'review_focus')
+    @classmethod
+    def _validate_notes(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if len(value) > _MAX_NOTE_LEN or '\x00' in value:
+            raise ValueError('text exceeds maximum allowed length or contains NUL bytes')
+        return value
+
+    @field_validator('prompt')
+    @classmethod
+    def _validate_prompt(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if len(value) > _MAX_PROMPT_LEN or '\x00' in value:
+            raise ValueError('prompt exceeds maximum allowed length or contains NUL bytes')
+        return value
 
 
 @router.post('/{task_id}/start')
@@ -107,6 +145,22 @@ class VerifyFindingsRequest(BaseModel):
     def _validate_language(cls, value: str | None) -> str:
         return normalize_review_language(value, strict=True)
 
+    @field_validator('backend', 'model', 'reasoning')
+    @classmethod
+    def _validate_short_fields(cls, value: str | None) -> str | None:
+        return _validate_short_opt(value)
+
+    @field_validator('finding_ids')
+    @classmethod
+    def _validate_finding_ids(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if len(value) > _MAX_FINDING_IDS:
+            raise ValueError('too many finding_ids')
+        for item in value:
+            _validate_short_opt(item)
+        return value
+
 
 @router.post('/{task_id}/verify')
 def verify_task_findings(
@@ -141,6 +195,17 @@ class BlindJuryRequest(BaseModel):
     @classmethod
     def _validate_language(cls, value: str | None) -> str:
         return normalize_review_language(value, strict=True)
+
+    @field_validator('backends')
+    @classmethod
+    def _validate_backends(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if len(value) > _MAX_JURY_BACKENDS:
+            raise ValueError('too many jury backends')
+        for item in value:
+            _validate_short_opt(item)
+        return value
 
 
 @router.post('/{task_id}/jury')

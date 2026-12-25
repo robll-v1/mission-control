@@ -116,7 +116,7 @@ def _without_unset_backend_values(layer: dict[str, Any]) -> dict[str, Any]:
     return {**layer, 'backend': _drop_unset_values(backend)}
 
 
-def _load_yaml_file(path: Path, *, strict: bool = False) -> dict[str, Any]:
+def _load_yaml_file(path: Path, *, strict: bool = False, reject_symlink: bool = False) -> dict[str, Any]:
     """Read a YAML config file as UTF-8.
 
     Config files are written as UTF-8 (``amc init`` emits UTF-8, and users paste
@@ -130,18 +130,39 @@ def _load_yaml_file(path: Path, *, strict: bool = False) -> dict[str, Any]:
     about to rewrite the file — silently treating a parseable-but-recoverable
     file as empty and saving over it destroys the user's content.
     """
+    fd = -1
     try:
-        st = path.stat()
+        if reject_symlink and path.is_symlink():
+            raise OSError(f'refusing symlinked config file: {path}')
+        flags = (
+            os.O_RDONLY
+            | getattr(os, 'O_NONBLOCK', 0)
+            | getattr(os, 'O_BINARY', 0)
+            | (getattr(os, 'O_NOFOLLOW', 0) if reject_symlink else 0)
+        )
+        fd = os.open(str(path), flags)
+        st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(f'not a regular file: {path}')
         if st.st_size > _MAX_CONFIG_BYTES:
             raise OSError(f'config file exceeds {_MAX_CONFIG_BYTES} bytes: {path}')
-        loaded = yaml.safe_load(path.read_text(encoding='utf-8'))
+        with os.fdopen(fd, 'rb') as handle:
+            fd = -1
+            raw = handle.read(_MAX_CONFIG_BYTES + 1)
+        if len(raw) > _MAX_CONFIG_BYTES:
+            raise OSError(f'config file exceeds {_MAX_CONFIG_BYTES} bytes: {path}')
+        loaded = yaml.safe_load(raw.decode('utf-8'))
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         if strict:
             raise ConfigError(f'{path}: {exc}') from exc
         print(f'[amc] warning: ignoring unreadable config {path}: {exc}', file=sys.stderr)
         return {}
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if loaded is None:
         return {}
     if not isinstance(loaded, dict):
@@ -155,6 +176,28 @@ def _load_yaml_file(path: Path, *, strict: bool = False) -> dict[str, Any]:
     return loaded
 
 
+def load_repo_yaml_file(repo_path: str) -> dict[str, Any]:
+    """Safely load ``<repo_path>/.amc.yaml`` without following symlinks escaping the repository."""
+    if not repo_path or '\x00' in repo_path:
+        return {}
+    try:
+        repo_root = Path(repo_path).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    cfg_path = repo_root / '.amc.yaml'
+    if not cfg_path.exists() and not cfg_path.is_symlink():
+        return {}
+    if cfg_path.is_symlink():
+        try:
+            resolved_cfg = cfg_path.resolve(strict=True)
+            resolved_cfg.relative_to(repo_root)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f'[amc] warning: ignoring symlinked config escaping repo {cfg_path}: {exc}', file=sys.stderr)
+            return {}
+        return _load_yaml_file(resolved_cfg, reject_symlink=True)
+    return _load_yaml_file(cfg_path, reject_symlink=True)
+
+
 def load_global_config(*, strict: bool = False) -> dict[str, Any]:
     """Load global user config from the platform config path."""
     path = _global_config_path()
@@ -165,8 +208,7 @@ def load_global_config(*, strict: bool = False) -> dict[str, Any]:
 
 def load_project_config(repo_path: str) -> dict[str, Any]:
     """Load the unmerged, untrusted project config layer."""
-    path = Path(repo_path) / '.amc.yaml'
-    return _load_yaml_file(path) if path.exists() else {}
+    return load_repo_yaml_file(repo_path)
 
 
 def load_repo_config(repo_path: str) -> dict[str, Any]:
@@ -283,9 +325,7 @@ class SettingsResolver:
         global_section = _extract_backend_section(load_global_config())
         repo_section: dict[str, Any] = {}
         if repo_path:
-            config_path = Path(repo_path) / '.amc.yaml'
-            if config_path.exists():
-                repo_section = _extract_backend_section(_load_yaml_file(config_path))
+            repo_section = _extract_backend_section(load_repo_yaml_file(repo_path))
 
         global_default_agent = _clean_opt(global_section.get('default'))
         repo_default_agent = _clean_opt(repo_section.get('default'))
@@ -469,11 +509,15 @@ def save_global_config(config: dict[str, Any]) -> None:
     """Atomically save the full global config mapping."""
     path = _global_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as handle:
-        temp_path = Path(handle.name)
+    fd, temp_name = tempfile.mkstemp(prefix='.config.', dir=path.parent)
+    temp_path = Path(temp_name)
     try:
-        with temp_path.open('w', encoding='utf-8') as handle:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             yaml.safe_dump(config, handle, default_flow_style=False, allow_unicode=True, sort_keys=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name == 'posix':
+            os.chmod(temp_path, 0o600)
         temp_path.replace(path)
     finally:
         temp_path.unlink(missing_ok=True)

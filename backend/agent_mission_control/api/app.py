@@ -7,8 +7,8 @@ import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from agent_mission_control.adapters import get_adapter, AVAILABLE_BACKENDS
@@ -260,6 +260,14 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title='PR Review Control', lifespan=lifespan)
 app.add_middleware(LocalSecurityMiddleware)
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception('Unhandled exception on %s %s', request.method, request.url.path)
+    return JSONResponse(status_code=500, content={'detail': 'Internal server error'})
+
+
 app.include_router(task_router)
 app.include_router(stats_router)
 app.include_router(config_router)
@@ -345,13 +353,20 @@ def root():
 def spa_fallback(full_path: str):
     if full_path == 'api' or full_path.startswith('api/'):
         raise HTTPException(status_code=404, detail='Not Found')
-    # Serve top-level bundled static files safely (no directory traversal).
+    if '\x00' in full_path:
+        raise HTTPException(status_code=404, detail='Not Found')
+    # Serve top-level bundled static files safely (no directory traversal or symlink escapes).
     if full_path and BUNDLED_UI_DIR.is_dir():
-        ui_root = BUNDLED_UI_DIR.resolve()
-        candidate = (ui_root / full_path).resolve()
         try:
+            ui_root = BUNDLED_UI_DIR.resolve()
+            raw_candidate = ui_root / full_path
+            if raw_candidate.is_symlink():
+                raise HTTPException(status_code=404, detail='Not Found')
+            candidate = raw_candidate.resolve()
             candidate.relative_to(ui_root)
-        except ValueError:
+        except HTTPException:
+            raise
+        except (OSError, RuntimeError, ValueError):
             raise HTTPException(status_code=404, detail='Not Found')
         if candidate.is_file():
             return FileResponse(candidate)

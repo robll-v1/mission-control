@@ -1,3 +1,4 @@
+import logging
 import os
 import shutil
 import stat
@@ -5,7 +6,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from agent_mission_control.core.context_compiler import ContextCompiler
 from agent_mission_control.core.config import resolve_backend_config
@@ -31,15 +32,48 @@ from agent_mission_control.services.sarif_exporter import task_to_sarif
 from agent_mission_control.services.markdown_exporter import task_to_markdown
 
 
+logger = logging.getLogger(__name__)
+
+_MAX_REPO_PATH_LEN = 4096
+_MAX_REVIEW_FOCUS_LEN = 16_384
+_MAX_PR_URL_LEN = 2048
+_MAX_SHORT_FIELD_LEN = 256
+
+
+def _validate_clean_field(value: str | None, *, name: str, max_len: int) -> str | None:
+    if value is None:
+        return None
+    if len(value) > max_len or '\x00' in value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f'invalid {name}')
+    return value
+
+
 class UpdateFindingStatusRequest(BaseModel):
     action: str | None = None
     status: str | None = None
+
+    @field_validator('action', 'status')
+    @classmethod
+    def _validate_fields(cls, value: str | None) -> str | None:
+        return _validate_clean_field(value, name='finding status', max_len=64)
 
 
 class OpenInEditorRequest(BaseModel):
     path: str
     line: int | None = None
     editor: str | None = None
+
+    @field_validator('path')
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        checked = _validate_clean_field(value, name='path', max_len=_MAX_REPO_PATH_LEN)
+        assert checked is not None
+        return checked
+
+    @field_validator('editor')
+    @classmethod
+    def _validate_editor(cls, value: str | None) -> str | None:
+        return _validate_clean_field(value, name='editor', max_len=64)
 
 
 def get_engine() -> MissionEngine:
@@ -153,10 +187,33 @@ def create_task(
     repo_path = request.repo_path.strip()
     if not repo_path:
         raise HTTPException(status_code=400, detail='repo_path is required')
-    if not Path(repo_path).exists():
-        raise HTTPException(status_code=400, detail=f'repo_path does not exist: {repo_path}')
+    if len(repo_path) > _MAX_REPO_PATH_LEN or '\x00' in repo_path or any(ord(ch) < 32 or ord(ch) == 127 for ch in repo_path):
+        raise HTTPException(status_code=400, detail='repo_path is invalid')
+    try:
+        repo_dir = Path(repo_path)
+        if not repo_dir.exists():
+            raise HTTPException(status_code=400, detail=f'repo_path does not exist: {repo_path}')
+        if not repo_dir.is_dir():
+            raise HTTPException(status_code=400, detail='repo_path must be a directory')
+    except HTTPException:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail='repo_path is invalid') from exc
 
     review_focus = request.review_focus.strip()
+    if len(review_focus) > _MAX_REVIEW_FOCUS_LEN or '\x00' in review_focus:
+        raise HTTPException(status_code=400, detail='review_focus exceeds maximum length or contains invalid characters')
+    for field_name, field_val in (
+        ('base', request.base),
+        ('backend', request.backend),
+        ('model', request.model),
+        ('reasoning', request.reasoning),
+    ):
+        try:
+            _validate_clean_field(field_val, name=field_name, max_len=_MAX_SHORT_FIELD_LEN)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     backend = resolve_backend_config(repo_path, backend=request.backend)['backend']
     task_model = (request.model or '').strip() or None
     task_reasoning = (request.reasoning or '').strip() or None
@@ -165,7 +222,7 @@ def create_task(
         pr_url = (request.pr_url or '').strip()
         if not pr_url:
             raise HTTPException(status_code=400, detail='pr_url is required for pull_request tasks')
-        if not is_github_pr_url(pr_url):
+        if len(pr_url) > _MAX_PR_URL_LEN or not is_github_pr_url(pr_url):
             raise HTTPException(status_code=400, detail='pr_url must be a GitHub pull request URL')
         try:
             pull_request = fetch_pull_request(pr_url)
@@ -218,6 +275,8 @@ def create_task(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         task = mission.create_task(
             title=local.title,
             repo_path=repo_path,
@@ -250,8 +309,9 @@ def create_task(
 
     try:
         compiled = contexts.compile_task(task)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f'failed to compile review context: {exc}') from exc
+    except Exception:
+        logger.exception('Failed to compile review context for task %s', task.id)
+        raise HTTPException(status_code=500, detail='failed to compile review context')
     mission.append_event(
         task_id=task.id,
         kind='task.context_compiled',
@@ -452,11 +512,12 @@ def delete_task(
         if task.worktree_path:
             try:
                 cleanup_res = execution.worktrees.cleanup_worktree(task)
-            except Exception as exc:
+            except Exception:
+                logger.exception('Failed to clean up review worktree for task %s', task.id)
                 raise HTTPException(
                     status_code=500,
-                    detail=f'failed to clean up review worktree: {exc}',
-                ) from exc
+                    detail='failed to clean up review worktree',
+                )
             if isinstance(cleanup_res, dict) and cleanup_res.get('exists_after'):
                 raise HTTPException(
                     status_code=500,
@@ -529,14 +590,29 @@ def _read_bounded_artifact_text(task_root: Path, rel_path: str, max_bytes: int) 
     if stat.S_ISLNK(root_lst.st_mode) or not stat.S_ISDIR(root_lst.st_mode):
         return None
     resolved_root = task_root.resolve()
+    current = resolved_root
+    for part in Path(rel_path).parts:
+        if part in ('', '.', '..'):
+            return None
+        current = current / part
+        try:
+            if current.is_symlink():
+                return None
+        except OSError:
+            return None
     candidate = resolved_root / rel_path
     try:
         resolved_file = candidate.resolve(strict=True)
         resolved_file.relative_to(resolved_root)
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return None
 
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, 'O_NOFOLLOW', 0)
+        | getattr(os, 'O_NONBLOCK', 0)
+        | getattr(os, 'O_BINARY', 0)
+    )
     fd = -1
     try:
         fd = os.open(str(resolved_file), flags)

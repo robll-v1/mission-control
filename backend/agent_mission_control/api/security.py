@@ -14,6 +14,7 @@ streaming cancellation/buffering interference.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 from urllib.parse import urlparse
@@ -21,6 +22,8 @@ from urllib.parse import urlparse
 _LOOPBACK_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
 _UNSAFE_METHODS = frozenset({'POST', 'PUT', 'PATCH', 'DELETE'})
 _STRICT_FETCH_SITES = frozenset({'same-origin', 'none'})
+_MAX_HOST_LEN = 512
+_MAX_ORIGIN_LEN = 2048
 
 
 def _extra_allowed_hosts() -> set[str]:
@@ -33,40 +36,72 @@ def _extra_allowed_origins() -> set[str]:
     return {item.strip().rstrip('/').lower() for item in raw.split(',') if item.strip()}
 
 
+def _parse_port(port_str: str) -> int | None:
+    if not port_str or not port_str.isascii() or not port_str.isdigit():
+        return None
+    if port_str.startswith('0') or len(port_str) > 5:
+        return None
+    port = int(port_str)
+    return port if 1 <= port <= 65535 else None
+
+
+def _has_control_or_space(value: str) -> bool:
+    return any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
 def parse_host_and_port(raw_host: str) -> tuple[str, int | None] | None:
     """Strictly parse an HTTP ``Host`` header into ``(hostname, port)``.
 
-    Returns ``None`` if the header is empty, malformed, contains whitespace or
-    userinfo (``@``), or specifies an invalid port.
+    Returns ``None`` if the header is empty, non-ASCII, malformed, contains
+    whitespace/control chars/userinfo (``@``), uses trailing dots, contains a
+    non-IPv6 bracketed literal, or specifies an invalid port.
     """
-    value = raw_host.strip()
-    if not value or any(ch.isspace() for ch in value) or '@' in value or '/' in value or '\\' in value:
+    value = raw_host.strip(' ')
+    if (
+        not value
+        or len(value) > _MAX_HOST_LEN
+        or not value.isascii()
+        or _has_control_or_space(value)
+        or '@' in value
+        or '/' in value
+        or '\\' in value
+    ):
         return None
     if value.startswith('['):
         end = value.find(']')
         if end == -1:
             return None
-        host = value[1:end].lower()
+        raw_ipv6 = value[1:end]
+        if not raw_ipv6 or '%' in raw_ipv6:
+            return None
+        try:
+            host = ipaddress.IPv6Address(raw_ipv6).compressed
+        except ValueError:
+            return None
         rest = value[end + 1:]
         if rest:
             if not rest.startswith(':'):
                 return None
-            port_str = rest[1:]
-            if not port_str.isdigit() or not 1 <= int(port_str) <= 65535:
+            port = _parse_port(rest[1:])
+            if port is None:
                 return None
-            return (host, int(port_str)) if host else None
-        return (host, None) if host else None
-    if value.count(':') > 1:
-        # Unbracketed IPv6 literal is invalid in HTTP Host header
+            return (host, port)
+        return (host, None)
+    if ']' in value or value.count(':') > 1:
+        # Unbracketed IPv6 literal or stray bracket is invalid in HTTP Host header
         return None
+    port: int | None = None
     if ':' in value:
         host_part, port_str = value.rsplit(':', 1)
-        if not port_str.isdigit() or not 1 <= int(port_str) <= 65535:
+        port = _parse_port(port_str)
+        if port is None:
             return None
         host = host_part.lower()
-        return (host, int(port_str)) if host else None
-    host = value.lower()
-    return (host, None) if host else None
+    else:
+        host = value.lower()
+    if not host or host.startswith('.') or host.endswith('.') or '..' in host:
+        return None
+    return (host, port)
 
 
 def parse_host_header(raw_host: str) -> str | None:
@@ -91,16 +126,29 @@ def _default_port(scheme: str) -> int:
     return 443 if scheme == 'https' else 80
 
 
-def is_allowed_origin(raw_origin: str, *, expected_host: tuple[str, int | None] | None = None) -> bool:
+def is_allowed_origin(
+    raw_origin: str,
+    *,
+    expected_host: tuple[str, int | None] | None = None,
+    expected_scheme: str | None = None,
+    allow_path: bool = False,
+) -> bool:
     """Return True if ``raw_origin`` (Origin or Referer URL) matches the server origin or allowlist.
 
     When ``expected_host`` is provided, requires exact ``(hostname, effective_port)``
-    matching against the request's ``Host`` header unless the origin is explicitly
-    listed in ``AMC_ALLOWED_ORIGINS`` (e.g., the Vite dev server port). This
-    prevents cross-port attacks from unrelated localhost services.
+    matching against the request's ``Host`` header (and scheme when ``expected_scheme``
+    is provided) unless the origin is explicitly listed in ``AMC_ALLOWED_ORIGINS``
+    (e.g., the Vite dev server port). This prevents cross-port and scheme-confusion
+    attacks from unrelated localhost services.
     """
-    value = raw_origin.strip()
-    if not value or value.lower() == 'null':
+    value = raw_origin.strip(' ')
+    if (
+        not value
+        or len(value) > _MAX_ORIGIN_LEN
+        or value.lower() == 'null'
+        or not value.isascii()
+        or _has_control_or_space(value)
+    ):
         return False
     try:
         parsed = urlparse(value)
@@ -111,13 +159,14 @@ def is_allowed_origin(raw_origin: str, *, expected_host: tuple[str, int | None] 
         return False
     if parsed.username is not None or parsed.password is not None:
         return False
-    try:
-        port = parsed.port
-    except ValueError:
+    if not allow_path and (parsed.path or parsed.params or parsed.query or parsed.fragment):
         return False
-    hostname = (parsed.hostname or '').lower()
-    if not hostname:
+    if not parsed.netloc:
         return False
+    parsed_host = parse_host_and_port(parsed.netloc)
+    if parsed_host is None:
+        return False
+    hostname, port = parsed_host
 
     # Construct canonical origin (scheme://host[:port]) for allowlist check
     if ':' in hostname:
@@ -133,8 +182,11 @@ def is_allowed_origin(raw_origin: str, *, expected_host: tuple[str, int | None] 
 
     if expected_host is not None:
         req_host, req_port = expected_host
+        req_scheme = expected_scheme.lower() if expected_scheme else scheme
+        if expected_scheme is not None and scheme != req_scheme:
+            return False
         eff_origin_port = port if port is not None else _default_port(scheme)
-        eff_req_port = req_port if req_port is not None else _default_port(scheme)
+        eff_req_port = req_port if req_port is not None else _default_port(req_scheme)
         return hostname == req_host and eff_origin_port == eff_req_port
 
     return True
@@ -170,6 +222,7 @@ class LocalSecurityMiddleware:
             return
 
         method = str(scope.get('method') or 'GET').upper()
+        req_scheme = str(scope.get('scheme') or 'http').lower()
 
         hosts: list[str] = []
         origins: list[str] = []
@@ -201,7 +254,12 @@ class LocalSecurityMiddleware:
             return
         explicit_origin_ok = False
         if len(origins) == 1:
-            if not is_allowed_origin(origins[0], expected_host=expected_host):
+            if not is_allowed_origin(
+                origins[0],
+                expected_host=expected_host,
+                expected_scheme=req_scheme,
+                allow_path=False,
+            ):
                 await _send_forbidden(
                     send,
                     'Forbidden: cross-origin requests are not allowed.',
@@ -225,7 +283,12 @@ class LocalSecurityMiddleware:
                 )
                 return
             if not origins and referers:
-                if len(referers) > 1 or not is_allowed_origin(referers[0], expected_host=expected_host):
+                if len(referers) > 1 or not is_allowed_origin(
+                    referers[0],
+                    expected_host=expected_host,
+                    expected_scheme=req_scheme,
+                    allow_path=True,
+                ):
                     await _send_forbidden(
                         send,
                         'Forbidden: cross-origin Referer on write request.',

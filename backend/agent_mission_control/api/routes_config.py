@@ -1,6 +1,8 @@
 """API routes for configuration management."""
 from __future__ import annotations
 
+import logging
+import os
 import shutil
 import stat
 import subprocess
@@ -8,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from agent_mission_control.adapters import get_adapter
 from agent_mission_control.core.backend_detector import BackendDetector, ModelFilter
@@ -24,7 +26,19 @@ from agent_mission_control.core.config import (
 )
 from agent_mission_control.core.proc import run_text
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix='/api/config', tags=['config'])
+
+_MAX_REPO_PATH_LEN = 4096
+_MAX_SHORT_SETTING_LEN = 256
+
+
+def _validate_short_setting(value: str | None, *, field_name: str, max_len: int = _MAX_SHORT_SETTING_LEN) -> str | None:
+    if value is None:
+        return None
+    if len(value) > max_len or '\x00' in value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f'invalid {field_name}')
+    return value
 
 
 class ModelReasoningResponse(BaseModel):
@@ -74,6 +88,18 @@ class SaveConfigRequest(BaseModel):
     reasoning: str | None = None
     variant: str | None = None
 
+    @field_validator('backend')
+    @classmethod
+    def _check_backend(cls, value: str) -> str:
+        checked = _validate_short_setting(value, field_name='backend', max_len=128)
+        assert checked is not None
+        return checked
+
+    @field_validator('model', 'reasoning', 'variant')
+    @classmethod
+    def _check_optional(cls, value: str | None) -> str | None:
+        return _validate_short_setting(value, field_name='setting', max_len=_MAX_SHORT_SETTING_LEN)
+
 
 class SaveConfigResponse(BaseModel):
     """Response for save config endpoint."""
@@ -87,6 +113,18 @@ class CheckAgentRequest(BaseModel):
     backend: str
     model: str | None = None
     reasoning: str | None = None
+
+    @field_validator('backend')
+    @classmethod
+    def _check_backend(cls, value: str) -> str:
+        checked = _validate_short_setting(value, field_name='backend', max_len=128)
+        assert checked is not None
+        return checked
+
+    @field_validator('model', 'reasoning')
+    @classmethod
+    def _check_optional(cls, value: str | None) -> str | None:
+        return _validate_short_setting(value, field_name='setting', max_len=_MAX_SHORT_SETTING_LEN)
 
 
 class CheckAgentResponse(BaseModel):
@@ -139,8 +177,9 @@ def detect_backends():
                 for b in backends
             ]
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f'Failed to detect backends: {str(e)}')
+    except Exception:
+        logger.exception('Failed to detect backends')
+        raise HTTPException(status_code=500, detail='Failed to detect backends')
 
 
 @router.get('/current')
@@ -196,19 +235,37 @@ def get_current_config():
             'variant': selected_view['variant'],
             'per_backend': per_backend,
         }}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f'Failed to load config: {str(e)}')
+    except Exception:
+        logger.exception('Failed to load global config')
+        raise HTTPException(status_code=500, detail='Failed to load config')
 
 
 def _is_git_repo_dir(resolved_root: Path) -> bool:
     git_entry = resolved_root / '.git'
+    if git_entry.is_symlink():
+        return False
     if git_entry.is_dir():
         return (git_entry / 'HEAD').is_file()
     if git_entry.is_file():
+        fd = -1
         try:
-            first_line = git_entry.read_text(encoding='utf-8', errors='replace').splitlines()[0].strip()
+            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
+            fd = os.open(str(git_entry), flags)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            with os.fdopen(fd, 'rb') as handle:
+                fd = -1
+                raw = handle.read(4096)
+            first_line = raw.decode('utf-8', errors='replace').splitlines()[0].strip()
         except (OSError, IndexError):
             return False
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         if not first_line.startswith('gitdir:'):
             return False
         raw_target = first_line[len('gitdir:'):].strip()
@@ -227,10 +284,18 @@ def _is_git_repo_dir(resolved_root: Path) -> bool:
 def _validate_effective_repo_path(repo_path: str | None) -> str | None:
     if repo_path is None or not repo_path.strip():
         return None
-    root = Path(repo_path.strip())
-    if not root.exists() or not root.is_dir():
-        raise HTTPException(status_code=400, detail='repo_path must be an existing directory')
-    resolved_root = root.resolve()
+    raw_repo = repo_path.strip()
+    if len(raw_repo) > _MAX_REPO_PATH_LEN or '\x00' in raw_repo or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_repo):
+        raise HTTPException(status_code=400, detail='repo_path is invalid')
+    try:
+        root = Path(raw_repo)
+        if not root.exists() or not root.is_dir():
+            raise HTTPException(status_code=400, detail='repo_path must be an existing directory')
+        resolved_root = root.resolve()
+    except HTTPException:
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail='repo_path is invalid') from exc
     if not _is_git_repo_dir(resolved_root):
         raise HTTPException(status_code=400, detail='repo_path must be a git repository')
     cfg_path = resolved_root / '.amc.yaml'
@@ -238,8 +303,8 @@ def _validate_effective_repo_path(repo_path: str | None) -> str | None:
         try:
             resolved_cfg = cfg_path.resolve(strict=True)
             st = resolved_cfg.stat()
-        except OSError as exc:
-            raise HTTPException(status_code=400, detail=f'unreadable .amc.yaml: {exc}') from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail='unreadable .amc.yaml') from exc
         if not resolved_cfg.is_relative_to(resolved_root) or not stat.S_ISREG(st.st_mode):
             raise HTTPException(status_code=400, detail='.amc.yaml must be a regular file inside repo_path')
         if st.st_size > _MAX_CONFIG_BYTES:
@@ -255,6 +320,11 @@ def get_effective_settings(
     reasoning: str | None = None,
 ):
     """Preview effective settings and the layer each value came from."""
+    for field_name, val in (('backend', backend), ('model', model), ('reasoning', reasoning)):
+        try:
+            _validate_short_setting(val, field_name=field_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     safe_repo = _validate_effective_repo_path(repo_path)
     try:
         resolved = SettingsResolver.resolve(
@@ -272,8 +342,9 @@ def get_effective_settings(
         }
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f'Failed to resolve effective settings: {str(e)}')
+    except Exception:
+        logger.exception('Failed to resolve effective settings')
+        raise HTTPException(status_code=500, detail='Failed to resolve effective settings')
 
 
 @router.post('/check-agent', response_model=CheckAgentResponse)
@@ -482,8 +553,9 @@ def save_config(request: SaveConfigRequest):
         )
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f'Failed to save config: {str(e)}')
+    except Exception:
+        logger.exception('Failed to save global config')
+        raise HTTPException(status_code=500, detail='Failed to save config')
 
 
 @router.get('/storage')
@@ -542,10 +614,13 @@ def get_repo_status(repo_path: str | None = Query(default=None)):
         'gh_authenticated': gh_authenticated,
     }
     raw_repo = (repo_path or '').strip()
-    if not raw_repo:
+    if not raw_repo or len(raw_repo) > _MAX_REPO_PATH_LEN or '\x00' in raw_repo or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_repo):
         return info
-    candidate = Path(raw_repo).expanduser()
-    if not candidate.is_dir():
+    try:
+        candidate = Path(raw_repo).expanduser()
+        if not candidate.is_dir():
+            return info
+    except (OSError, RuntimeError, ValueError):
         return info
     info['exists'] = True
     safe_git_prefix = [
