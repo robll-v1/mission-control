@@ -1,97 +1,138 @@
-# Frontend
+# Frontend (Lean Workbench)
 
-React + TypeScript + Vite single-page console for PR review management.
+React 19 + TypeScript + Vite single-page **Workbench** for Mission Control.
+Packaged wheels bundle the compiled frontend into
+`backend/agent_mission_control/static/ui/` so end users can run `amc start`
+without Node.js installed.
 
-![Review detail, light](../docs/screenshots/review-light.png)
+![Mission Control Workbench](../docs/screenshots/workbench-hero.png)
 
 <details>
-<summary>Dark theme &amp; mobile</summary>
+<summary>More workbench views (per-round switcher, unified diff, model selection)</summary>
 
-![Review detail, dark](../docs/screenshots/review-dark.png)
-![Review detail, mobile](../docs/screenshots/review-mobile.png)
+![Per-round agent, model, and reasoning switcher](../docs/screenshots/workbench-popover.png)
+![Unified diff view in the Changes tab](../docs/screenshots/workbench-changes.png)
+![Dynamic local CLI & reasoning level detection](../docs/screenshots/workbench-settings.png)
 
 </details>
 
 ## Features
-- Task list sidebar with status indicators; collapses to a drawer under 900px
-- Verdict banner summarising the latest round: verdict, finding count, severity breakdown
-- Findings list with severity rail, monospace `file:line`, and per-finding detail
-- Review timeline with real-time SSE event streaming
-- Review round history with per-round verdict, note, duration, and commit
-- Artifacts tab for context snapshots, diffs, and summaries
-- Modal-based task creation from GitHub PR URLs
-- Light and dark themes; follows the OS preference, remembers an explicit choice
-- English by default, Simplified Chinese from the top bar (EN / 中文); remembers an explicit choice
+
+- **Review sidebar**: lists local and GitHub PR tasks with repository and status
+  filters; collapses into a drawer on narrow viewports.
+- **Verdict & multi-round strip**: shows the latest verdict, severity counts,
+  `uncovered_submodules` banner when applicable, per-round history cards, and
+  export actions (Markdown & SARIF 2.1.0).
+- **Per-round agent switcher (`RunRoundPopover`)**: change agent, model,
+  reasoning effort, output language, round note, or focus override before any
+  round without recreating the review.
+- **5 detail tabs**:
+  - **Findings**: cross-round tracked findings (`New`, `Persistent`,
+    `Unverified`, `Likely fixed`, plus human `Resolved` / `Dismissed` / `Undo`),
+    Cold Falsification and Blind Jury attestation badges, inline code snippets,
+    and allowlisted `Open in editor`.
+  - **Activity**: real-time SSE timeline streamed via `useTaskStream` with
+    `Last-Event-ID` resume and overflow resync, plus `ProgressStepper` (scoping
+    the read-only sandbox badge strictly to Codex).
+  - **Changes**: unified diff viewer over the exact frozen snapshot.
+  - **Checks**: validation check runs (`standard` / `full`).
+  - **Artifacts**: raw compiled context, diffs, and exported summaries.
+- **Model selection (`WorkbenchSettings`)**: dynamically reads locally detected
+  CLIs, models, and per-model reasoning levels, with a non-LLM `Check agent`
+  static probe.
+- **Bilingual UI**: English by default, Simplified Chinese (`中文`) via the top
+  bar (`EN` / `中文`).
+
+## Source layout
+
+```text
+frontend/
+  src/
+    main.tsx                    # Mounts <WorkbenchApp /> and imports workbench.css
+    i18n.ts                     # EN / zh-CN dictionary (typed against `en`)
+    findings.ts                 # Finding filtering, counts, and optimistic state updates
+    runSettings.ts              # Agent / model / reasoning draft & payload helpers
+    eventStream.ts              # SSE cursor, deduplication, and overflow logic
+    startTracker.ts             # Pending start-request tracking
+    workbench/
+      WorkbenchApp.tsx          # Top-level Workbench state and layout
+      WorkbenchSidebar.tsx      # Review list and repo/status filters
+      WorkbenchTabs.tsx         # Findings, Changes, Checks, and Artifacts tabs
+      VerdictCard.tsx           # Verdict summary, Cold Falsification & Jury controls
+      RoundsStrip.tsx           # Horizontal multi-round selector strip
+      FindingCard.tsx           # Finding detail, attestations, and disposition controls
+      ActivityFeed.tsx          # Live event log feed
+      ProgressStepper.tsx       # Stage progress bar and Codex sandbox badge
+      RunRoundPopover.tsx       # Per-round agent/model/reasoning/focus editor
+      NewReviewModal.tsx        # Create local repo or GitHub PR review modal
+      WorkbenchSettings.tsx     # Local agent capability viewer and Check agent probe
+      useTaskStream.ts          # EventSource lifecycle + reconnect/resync hook
+      api.ts                    # Typed REST API client & normalizers
+      exportDownload.ts         # Markdown / SARIF download & clipboard helpers
+      progress.ts               # Stage-to-step helpers
+      types.ts                  # Workbench TypeScript types
+      Icons.tsx                 # Inline SVG icon set
+      workbench.css             # Light-first design tokens (--wb-*) and styles
+  tests/
+    *.test.ts                   # Pure-function unit tests run via `node --test`
+```
 
 ## Design system
 
-Tokens live at the top of `src/styles.css`. Everything else consumes CSS custom
-properties, so re-theming means editing one block.
+All Workbench styling and CSS custom properties live in
+`src/workbench/workbench.css`. The Workbench uses a **light-first** palette
+where chrome stays neutral and color is reserved for accent, verdict, and
+severity semantics:
 
 | Group | Tokens |
 |---|---|
-| Surfaces | `--bg`, `--surface`, `--surface-sunken`, `--surface-hover` |
-| Lines | `--border`, `--border-strong` |
-| Text | `--text`, `--text-secondary`, `--text-muted` |
-| Brand | `--accent`, `--accent-hover`, `--accent-soft`, `--accent-ring` |
-| Semantic | `--ok`, `--warn`, `--danger`, `--neutral` (+ `-soft` fills) |
-| Severity | `--sev-critical`, `--sev-high`, `--sev-medium`, `--sev-low` (+ `-soft`) |
-| Type | `--font-sans`, `--font-serif`, `--font-mono` |
+| Surfaces | `--wb-bg`, `--wb-surface`, `--wb-sidebar` |
+| Borders | `--wb-border`, `--wb-border-strong` |
+| Text | `--wb-t1`, `--wb-t2`, `--wb-t3` |
+| Accent | `--wb-ac`, `--wb-ac-bg`, `--wb-ac-hover` |
+| Severity & status | `--wb-crit` / `--wb-crit-bg`, `--wb-high` / `--wb-high-bg`, `--wb-med` / `--wb-med-bg`, `--wb-low` / `--wb-low-bg`, `--wb-ok` / `--wb-ok-bg` |
+| Typography | `--wb-font`, `--wb-mono` |
 
-### Two moods
+Conventions:
 
-The themes are not the same design with the lights turned off.
+- **System font stacks only** — zero webfont network requests so the local
+  Workbench renders immediately offline.
+- **Accessible focus & motion** — global `:focus-visible` outlines use
+  `--wb-ac`, and `@media (prefers-reduced-motion: reduce)` disables animations
+  and transitions.
+- **Monospace identifiers** — file paths, line numbers, SHAs, and raw code/JSON
+  blocks use `--wb-mono` with safe wrapping (`pre-wrap` / `break-word`).
 
-- **Light — warm paper.** Surfaces carry a slight yellow cast. Hue does the
-  semantic work: red / amber / slate / grey for the severity ramp.
-- **Dark — matte monochrome.** No hue anywhere. Flat neutral surfaces, hairline
-  borders, `--shadow` disabled so nothing reads as glossy. Meaning is carried by
-  a **luminance ramp — brighter means more urgent** — so `--danger` is the
-  brightest value in the theme and `--ok` one of the dimmest.
+## Interface text (`src/i18n.ts`)
 
-Because the dark ramp has no hue, severity must never depend on it alone. Every
-state also carries a text label (`Critical/High/Medium/Low`,
-`Review failed/Needs attention/No issues found`, or their Chinese equivalents),
-and links carry a persistent underline rather than a colour shift.
+All UI strings live in `src/i18n.ts` (`en` default and `zh-CN`). Because `en`
+defines the `Messages` TypeScript shape, any missing or extra key in `zh-CN`
+fails `npx tsc --noEmit` and is also verified at runtime by
+`tests/i18n.test.ts`.
 
-Conventions worth keeping:
+- The top-bar switch stores an explicit UI language choice in `localStorage`
+  under `amc_ui_language`.
+- Review output language (`'en' | 'zh'`, defaulting to `'en'`) is configured
+  independently per round in `RunRoundPopover`; switching the interface
+  language does not change the language the reviewer writes in.
 
-- **Colour means something.** Hue (light) or luminance (dark) is reserved for
-  status, verdict, and severity. Chrome stays neutral in both.
-- **Severity has its own ramp**, not aliases of the semantic colours — it needs
-  four distinguishable steps, and every step is used as *text*, so all four must
-  clear 4.5:1 on `--surface`.
-- **Serif for voice, sans for UI.** The brand, page title, verdict word, and
-  round number use `--font-serif`; controls and data use `--font-sans`.
-- **Monospace for identifiers.** Paths, SHAs, and event kinds use `--font-mono`
-  so they are scannable and never re-wrap mid-token.
-- **Fonts are system stacks.** No webfont requests — this is a local-first tool
-  and should render instantly offline.
-- **Prose stays readable.** Long text is capped around 72–74 characters.
-- Dark mode is driven by `data-theme` on `<html>`; `prefers-color-scheme` only
-  seeds the initial value.
-- `prefers-reduced-motion` disables the running-task pulse and transitions.
+## Development, testing & bundling
 
-## Interface text
+From the repository root:
 
-All interface text lives in `src/i18n.ts`, in English (`en`, the default) and
-Simplified Chinese (`zh-CN`). `en` defines the shape of the dictionary, so a key
-missing from another language fails `npx tsc --noEmit`; `tests/i18n.test.ts`
-checks the same at runtime.
+```bash
+# Start Vite dev server on http://127.0.0.1:5173 (proxies /api to :8000)
+./scripts/dev-frontend.sh
 
-- The top-bar switch stores an explicit choice in localStorage under
-  `amc_ui_language`. Until the user picks one, the UI is English.
-- The review output language is a separate setting. Each start request sends
-  `{"language": "en"}` (`DEFAULT_REVIEW_LANGUAGE`), which the backend honors
-  (and also defaults to `'en'` when omitted); switching the interface to
-  Chinese does not change the review output language.
-- Text from the server, such as error details and review summaries, is shown as sent.
+# Build frontend/dist and sync bundled assets into backend/agent_mission_control/static/ui/
+python3 scripts/build_frontend.py
+```
 
-## Run
-- From the repository root: `./scripts/dev-frontend.sh`
-- Default: `http://127.0.0.1:5173` (proxies API to backend on `:8000`)
+From `frontend/`:
 
-## Build
-- From this directory: `npm run build`
-- Type check only: `npx tsc --noEmit`
-- Unit tests: `npm test` (Node 22.18 or later)
+```bash
+npm ci
+npx tsc --noEmit   # TypeScript type check
+npm test           # Unit tests (Node 22.18+, runs node --test "tests/**/*.test.ts")
+npm run build      # Production Vite build into frontend/dist/
+```

@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="#快速开始"><strong>快速开始</strong></a> &nbsp;&middot;&nbsp;
+  <a href="#更多集成方式"><strong>更多集成</strong></a> &nbsp;&middot;&nbsp;
   <a href="#为什么不直接让当前-agent-自审"><strong>为什么交叉审查</strong></a> &nbsp;&middot;&nbsp;
   <a href="#真实捕获案例"><strong>真实战绩</strong></a> &nbsp;&middot;&nbsp;
   <a href="#工作台预览"><strong>工作台</strong></a> &nbsp;&middot;&nbsp;
@@ -33,9 +34,9 @@
 
 ## 快速开始
 
-推荐通过 **Skill + CLI** 直接嵌进你现有的 Coding Agent 工作流，也可以一行拉起 **本地 Web 工作台**（无需安装 Node.js）。
+**30 秒跑通** `git push` 前的本地交叉审查——直接通过 **Agent Skill** 嵌进现有编码 Agent，或在终端用 **零克隆 CLI**（`uvx`）一行执行。
 
-### 方式 A：Agent Skill（直接嵌进 Claude Code / Codex / Cursor / OpenCode）
+### 1. 在你的编码 Agent 中调用（Agent Skill）
 
 ```bash
 npx skills add robll-v1/mission-control -g
@@ -47,9 +48,65 @@ npx skills add robll-v1/mission-control -g
 用 mission-control 对我当前未提交改动做一次交叉审查，修掉确认的问题后再复审第 2 轮。
 ```
 
-内置 Skill（[`skills/mission-control/SKILL.md`](skills/mission-control/SKILL.md)）会自动避开当前宿主、选择本机已装的**第二个** CLI（例如 Claude Code 写代码 → Codex 审查），调用 `amc review --format json`（本机未全局装 `amc` 时自动走 `uvx`），并在修复后自动复审。
+内置 Skill（[`skills/mission-control/SKILL.md`](skills/mission-control/SKILL.md)）会自动避开当前宿主、选择本机已装的**第二个** CLI（例如 Claude Code 写代码 → Codex 审查），调用 `amc review --format json`（未全局安装 `amc` 时自动走 `uvx`），并在修复后自动复审。
 
-### 方式 B：MCP Server（Claude Code / Cursor / Windsurf / Claude Desktop）
+### 2. 在终端直接运行（`uvx` 零克隆 CLI）
+
+```bash
+# 无需克隆仓库或全局安装，直接交叉审查当前未提交改动
+uvx agent-mission-control review --backend codex --reasoning high --format json --exit-code
+```
+
+希望常驻安装到本机：
+
+```bash
+pipx install agent-mission-control   # 或：pip install agent-mission-control
+amc review --exit-code               # 审查本地未提交改动（或直接传入 GitHub PR URL）
+amc doctor                           # 不调用大模型的静态探针，检查本机 CLI 与推理档位
+```
+
+<details>
+<summary>30 秒合成演示仓库体验 / 从源码安装</summary>
+
+```bash
+# 生成含合成 SQL 注入的极简演示仓库（详见 examples/first-review/README.md）
+python3 examples/first-review/make_demo_repo.py /tmp/amc-demo-notes
+amc review --repo /tmp/amc-demo-notes --format json --exit-code
+
+# 应用修复（保持未提交）并换另一个 Agent 与推理档位跑第 2 轮
+python3 examples/first-review/make_demo_repo.py /tmp/amc-demo-notes --apply-fix
+amc review --repo /tmp/amc-demo-notes --backend codex --reasoning high --format json --exit-code
+```
+
+贡献者从源码安装：
+
+```bash
+git clone https://github.com/robll-v1/mission-control.git
+cd mission-control
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+pytest -q
+cd frontend && npm ci && npx tsc --noEmit && npm test && npm run build
+```
+
+</details>
+
+---
+
+## 更多集成方式
+
+所有入口共享同一个本地 SQLite 数据库与跨进程任务租约——你在 CLI、MCP 或 pre-push hook 发起的审查，随时可在 Web 工作台直接查看。
+
+| 集成方式 | 入口 / 命令 | 适用场景 |
+|---|---|---|
+| **MCP Server** | `claude mcp add mission-control -- uvx agent-mission-control mcp` | 在 Claude Code、Cursor、Windsurf、Claude Desktop 中通过 7 个原生工具编排审查 |
+| **本地 Web 工作台** | `uvx agent-mission-control start`（或 `amc start`） | 可视化多轮分诊、统一 Diff、冷证伪、双模型盲审、导出 Markdown/SARIF（无需 Node.js） |
+| **Git pre-push Hook** | `amc hook install --backend codex --base main` | `git push` 前自动触发本地审查门禁，并安全串联已有 hook（`pre-push.amc-prev`） |
+| **GitHub Actions 与策略门禁** | `amc init --ci` / `--fail-on high` / `.amcignore` | PR 自动审查、SARIF 代码扫描注解、幂等置顶评论、严重度门禁与持久化抑制（[指南](docs/github-actions.md)） |
+| **Python SDK** | `from agent_mission_control.sdk import ReviewEngine` | 程序化编排自定义审查流水线与脚本集成 |
+
+<details>
+<summary><strong>MCP Server</strong> — 7 个正交工具，与工作台共享 SQLite</summary>
 
 ```bash
 # Claude Code 一行接入
@@ -69,59 +126,109 @@ claude mcp add mission-control -- uvx agent-mission-control mcp
 }
 ```
 
-提供 7 个正交工具（`check_agents`、`start_review`、`wait_review`、`verify_findings`、`run_blind_jury`、`update_finding`、`abort_review`），直接驱动本机 CLI 并与 `amc start` 共享同一个 SQLite 数据库（随时打开 Web 工作台即可查看 MCP 发起的任务、Diff、2/2 双模型盲审共识与跨模型冷证伪证据）。
+提供 7 个工具（`check_agents`、`start_review`、`wait_review`、`verify_findings`、`run_blind_jury`、`update_finding`、`abort_review`），驱动本机 CLI 并与 `amc start` 共享同一个 SQLite 数据库——随时打开 Web 工作台即可查看 MCP 发起的任务、Diff、2/2 盲审共识与跨模型冷证伪证据。
 
-### 方式 C：CLI 或本地 Web 工作台（`uvx` 零克隆启动）
-
-```bash
-# 终端审查未提交改动（可选 --verify-with auto 用第二个本地 CLI 对发现项做冷证伪）
-uvx agent-mission-control review --backend codex --reasoning high --verify-with auto --format json --exit-code
-
-# 或配合内置审查预设（security / concurrency / api / performance / correctness）运行同快照双模型盲审
-uvx agent-mission-control review --jury --preset security --format json --exit-code
-
-# 或原子导出 SARIF 2.1.0（支持 --include/--exclude 范围过滤），或向 GitHub PR 发布幂等置顶评论
-uvx agent-mission-control review --jury --exclude 'dist/**' --format sarif -o amc.sarif.json --exit-code
-uvx agent-mission-control review https://github.com/owner/repo/pull/123 --jury --post-comment --dry-run
-
-# 或查看本地多轮审查统计 / 启动本地 Web 工作台（内置 React 静态包，无需 Node.js）
-uvx agent-mission-control stats --here
-uvx agent-mission-control start
-```
-
-希望常驻安装到本机：
-
-```bash
-pipx install agent-mission-control   # 或：pip install agent-mission-control
-amc review      # 命令行审查（支持 --preset、--include/--exclude、--jury、--post-comment、--format sarif -o）
-amc stats       # 查看 SQLite 多轮审查统计（轮次、问题分布、冷证伪率与 2/2 盲审共识）
-amc start       # 启动 127.0.0.1 本地工作台，支持导出 Markdown 与 SARIF（amc stop 停止）
-amc doctor      # 不调用大模型的静态探针，检查 CLI 参数与推理档位
-```
+</details>
 
 <details>
-<summary>30 秒合成演示仓库体验 / 从源码安装</summary>
+<summary><strong>本地 Web 工作台与多轮统计</strong> — 内置 React 静态包，无需 Node.js</summary>
 
 ```bash
-# 生成含合成 SQL 注入的极简演示仓库
-python3 examples/first-review/make_demo_repo.py /tmp/amc-demo-notes
-amc review --repo /tmp/amc-demo-notes --format json --exit-code
-
-# 应用修复（保持未提交）并换另一个 Agent 与推理档位跑第 2 轮
-python3 examples/first-review/make_demo_repo.py /tmp/amc-demo-notes --apply-fix
-amc review --repo /tmp/amc-demo-notes --backend codex --reasoning high
+uvx agent-mission-control start     # 在 http://127.0.0.1:8000 启动工作台（amc stop 停止）
+uvx agent-mission-control stats --here
 ```
 
-贡献者从源码安装：
+- 可视化浏览多轮卡片、内联代码片段、统一 Diff 与冷证伪 / 双模型盲审证据。
+- 直接从工作台导出 Markdown 或 SARIF 2.1.0 报告。
+- `amc stats [--here] [--json]` 汇总 SQLite 中的轮次、问题分布、冷证伪率与 2/2 盲审共识。
+
+</details>
+
+<details>
+<summary><strong>Git pre-push Hook（<code>amc hook</code>）与 GitHub Actions（<code>amc init --ci</code>）</strong></summary>
 
 ```bash
-git clone https://github.com/robll-v1/mission-control.git
-cd mission-control
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
-pytest -q
-cd frontend && npm ci && npx tsc --noEmit && npm test && npm run build
+# 本地 pre-push hook（原有 hook 自动保留为 pre-push.amc-prev 并优先执行；单次跳过可用 AMC_SKIP_HOOK=1 git push）
+amc hook install --backend codex --base main --timeout 600
+amc hook status --json
+amc hook uninstall
+
+# 一键生成 .github/workflows/amc-review.yml（复用 Action + SARIF 代码扫描 + PR 置顶评论）
+amc init --ci
 ```
+
+完整权限配置、Action 参数、SARIF 上传与 PR 置顶评论说明见 [`docs/github-actions.md`](docs/github-actions.md)。
+
+</details>
+
+<details>
+<summary><strong>策略门禁（<code>--fail-on</code>、<code>--fail-on-new</code>）、<code>.amcignore</code> 抑制与进阶 CLI</strong></summary>
+
+```bash
+# 按严重度与仅拦截新增问题做门禁
+amc review --fail-on high --fail-on-new --exit-code
+
+# 同快照双模型盲审 + 内置审查预设（security / concurrency / api / performance / correctness）
+amc review --jury --preset security --format json --exit-code
+
+# 用第二个本机 CLI 对报告问题做 1 轮跨模型冷证伪
+amc review --backend codex --verify-with auto --format json --exit-code
+
+# 路径范围过滤 + 原子导出 SARIF 2.1.0，或向 GitHub PR 发布幂等置顶评论
+amc review --jury --include 'src/**' --exclude 'dist/**' --format sarif -o amc.sarif.json --exit-code
+amc review https://github.com/owner/repo/pull/123 --jury --post-comment --dry-run
+```
+
+可在仓库根目录通过 `.amcignore`（支持路径 glob 与持久化 `fp:<fingerprint>`，行尾可加 `# reason` 注释）或在 `.amc.yaml` 的 `review.suppress` / `review.fail_on` 中配置持久化抑制与门禁阈值：
+
+```text
+# 构建产物
+dist/**
+# 已在 SEC-42 中确认接受的风险
+fp:9f2c8b14a7d3e012 # 已与安全团队评审确认
+```
+
+</details>
+
+<details>
+<summary><strong>Python SDK、配置分层（<code>.amc.yaml</code>）、存储路径与架构文档</strong></summary>
+
+```python
+from agent_mission_control.sdk import ReviewEngine
+
+engine = ReviewEngine(language="en", backend="codex", reasoning="high")
+report = engine.review("/path/to/repo")
+for f in report.findings:
+    print(f"[{f.severity}] {f.path}:{f.line} — {f.summary}")
+```
+
+配置优先级：`命令行参数（--model / --reasoning）> 环境变量（AMC_MODEL / AMC_REASONING）> 仓库 .amc.yaml > 全局 ~/.config/amc/config.yaml > Agent 默认`。
+
+```yaml
+repo:
+  base_branch: main
+
+backend:
+  default: codex
+  codex:
+    model: gpt-6.1-terra
+    reasoning: high
+
+review:
+  fail_on: high
+
+validation:
+  default_mode: standard
+  checks:
+    tests:
+      command: pytest -q
+      modes: [standard, full]
+      required: true
+```
+
+全局配置位于 `~/.config/amc/config.yaml`（遵循 `XDG_CONFIG_HOME`）。SQLite 数据库（`amc.db`）、产物（`runtime/`）与短路径隔离 worktree（`wt/<task_id>`）保存在系统应用数据目录（macOS `~/Library/Application Support/amc`、Linux `~/.local/share/amc`、Windows `%APPDATA%\amc`），可通过 `AMC_DATA_DIR` 覆盖。
+
+延伸阅读：[架构与时序图](docs/architecture-and-sequence-diagrams.md) &middot; [本地快照设计](docs/local-review-design.md) &middot; [GitHub Actions 与 Hooks](docs/github-actions.md) &middot; [项目设计历程（归档）](docs/history/project-design-history.md)
 
 </details>
 
@@ -188,55 +295,6 @@ cd frontend && npm ci && npx tsc --noEmit && npm test && npm run build
 | **协议** | MIT 开源 | 闭源 | 闭源 | 开源 |
 
 <sub>整理自公开文档，如有出入欢迎提交 PR 修正。</sub>
-
----
-
-## CLI、SDK 与配置
-
-```bash
-# CLI
-amc review [PR_URL] [--repo PATH] [--backend codex|claude-code|opencode|copilot] [--model MODEL] [--reasoning LEVEL] [--verify-with auto|BACKEND] [--jury [--jury-backends A,B]] [--include GLOB] [--exclude GLOB] [--focus TEXT] [--format markdown|json|sarif] [-o FILE] [--exit-code]
-amc start [--port 8000] [--no-browser]   # amc status / amc stop / amc doctor / amc init [--global]
-```
-
-```python
-from app.sdk import ReviewEngine
-
-engine = ReviewEngine(language="en", backend="codex", reasoning="high")
-report = engine.review("/path/to/repo")
-for f in report.findings:
-    print(f"[{f.severity}] {f.path}:{f.line} — {f.summary}")
-```
-
-<details>
-<summary>配置分层（<code>.amc.yaml</code>）、存储路径与架构文档</summary>
-
-配置优先级：`命令行参数（--model / --reasoning）> 环境变量（AMC_MODEL / AMC_REASONING）> 仓库 .amc.yaml > 全局 ~/.config/amc/config.yaml > Agent 默认`。
-
-```yaml
-repo:
-  base_branch: main
-
-backend:
-  default: codex
-  codex:
-    model: gpt-6.1-terra
-    reasoning: high
-
-validation:
-  default_mode: standard
-  checks:
-    tests:
-      command: pytest -q
-      modes: [standard, full]
-      required: true
-```
-
-全局配置位于 `~/.config/amc/config.yaml`（遵循 `XDG_CONFIG_HOME`）。SQLite 数据库、产物与短路径隔离 worktree（`<data_dir>/wt/<task_id>`）保存在系统应用数据目录（macOS `~/Library/Application Support/amc`、Linux `~/.local/share/amc`、Windows `%APPDATA%\amc`），可通过 `AMC_DATA_DIR` 覆盖。
-
-延伸阅读：[架构与时序图](docs/architecture-and-sequence-diagrams.md) &middot; [本地快照设计](docs/local-review-design.md) &middot; [项目设计历程](docs/project-design-history.md)
-
-</details>
 
 ---
 

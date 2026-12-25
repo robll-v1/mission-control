@@ -1,8 +1,11 @@
 # Mission Control 项目设计、迭代设计与开发历程
 
+> **历史里程碑归档快照（Historical Snapshot）**：本文档记录了截至 `530e0b6`（2026-04）的早期架构收敛与迭代历程，仅作历史背景参考。文中关于“MCP 已归档/停用”以及旧目录路径（`backend/app/`、仓库根目录 `data/` 与 `runtime/`）的表述**不代表当前实现**。
+> 当前架构（`backend/agent_mission_control/`、7 工具共享 SQLite 的 MCP Server、OS 应用数据目录、Blind Jury / Cold Falsification、策略门禁与 CI 集成）请阅读 [`../architecture-and-sequence-diagrams.md`](../architecture-and-sequence-diagrams.md)、[`../local-review-design.md`](../local-review-design.md) 与 [`../../README.md`](../../README.md)。
+
 本文档整理 `mission-control` 的项目定位、核心设计、关键迭代决策与开发历程，作为 README 之外的长期设计记录。它不是面向外部用户的产品文案，而是面向项目维护者的设计总览。
 
-如果想看更正式的图示版说明，请继续阅读 [`architecture-and-sequence-diagrams.md`](architecture-and-sequence-diagrams.md)。
+如果想看当前主架构的正式图示版说明，请继续阅读 [`../architecture-and-sequence-diagrams.md`](../architecture-and-sequence-diagrams.md)。
 
 ## 1. 项目定位
 

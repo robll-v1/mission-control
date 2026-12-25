@@ -1,5 +1,7 @@
 # P3 Evaluation & Real Two-Round Case Study
 
+> **Historical Milestone Snapshot (Archived)**: This report records the live two-round evaluation and 10-sample verification matrix captured when Phase 3 (`feat/p3-findings-tracking`) introduced SQLite-backed finding tracking. Later releases renamed `backend/app/` to `backend/agent_mission_control/`, unified cross-agent matching under `core/finding_matcher.py`, and added Cold Falsification, Blind Dual-Review Jury, policy gating, and MCP/CI integrations. For current system documentation, see [`../architecture-and-sequence-diagrams.md`](../architecture-and-sequence-diagrams.md) and [`../local-review-design.md`](../local-review-design.md).
+
 - **Date**: 2026-11-24
 - **Branch**: `feat/p3-findings-tracking`
 - **Scope**: First-class SQLite `findings` table, JSON-first / Markdown-fallback parser, cross-round `FindingTracker`, snapshot-based `Likely fixed` verification, and user terminal states (`Resolved` / `Dismissed` / `Undo`).
@@ -8,7 +10,7 @@
 
 ## 1. Live Two-Round Codex Case Study (Non-Empty Fix Diff)
 
-Executed directly through `ExecutionService` on a freshly generated [`examples/first-review/make_demo_repo.py`](../examples/first-review/make_demo_repo.py) repository using local **`codex-cli 0.169.0`** (`model=gpt-6.1-terra`, `reasoning=low`, `sandbox=read-only`):
+Executed directly through `ExecutionService` on a freshly generated [`examples/first-review/make_demo_repo.py`](../../examples/first-review/make_demo_repo.py) repository using local **`codex-cli 0.169.0`** (`model=gpt-6.1-terra`, `reasoning=low`, `sandbox=read-only`):
 
 | Round | Revision (`local_snapshot_sha`) | Parser | Verdict | Tracked Findings State |
 |---|---|---|---|---|
