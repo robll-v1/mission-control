@@ -2,17 +2,15 @@ import { useEffect, useState } from 'react'
 import type { Messages } from '../i18n'
 import { formatElapsed, formatShortTime } from './api'
 import { CheckIcon } from './Icons'
+import { hasReadOnlySandbox, stepIndexForStage } from './progress'
 import type { ReviewRound, Task } from './types'
+
+export { hasReadOnlySandbox, stepIndexForStage }
 
 export type PendingRoundSpec = {
   backend: string
   model?: string | null
   reasoning?: string | null
-}
-
-/** Only Codex CLI passes an explicit `--sandbox read-only` OS sandbox flag. */
-export function hasReadOnlySandbox(backend?: string | null): boolean {
-  return (backend || '').trim().toLowerCase() === 'codex'
 }
 
 type Props = {
@@ -21,14 +19,6 @@ type Props = {
   pendingSpec?: PendingRoundSpec | null
   roundNumber: number
   t: Messages
-}
-
-function stepIndexForStage(stage: string, status: string): number {
-  if (stage === 'preflight') return 0
-  if (stage === 'prepare_review' || status === 'ingesting') return 1
-  if (stage === 'review_in_progress' || status === 'running') return 2
-  if (stage === 'review_done' || status === 'completed') return 3
-  return 2
 }
 
 export function ProgressStepper({ task, activeRound, pendingSpec, roundNumber, t }: Props) {

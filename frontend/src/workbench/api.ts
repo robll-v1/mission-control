@@ -1,23 +1,34 @@
-import { computeAttestationCounts, computeFindingCounts } from '../findings'
+import { computeAttestationCounts, computeFindingCounts } from '../findings.ts'
 import type { TaskDetail, TaskDetailResponse } from './types'
+
+export function parseApiErrorText(text: string, status: number): string {
+  let message = text
+  try {
+    const payload = JSON.parse(text) as { detail?: unknown }
+    if (typeof payload.detail === 'string') message = payload.detail
+  } catch {
+    // Keep non-JSON text as-is.
+  }
+  return message || `Request failed (${status})`
+}
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
     ...init,
+    headers: { 'Content-Type': 'application/json', ...init?.headers },
   })
   if (!response.ok) {
-    const text = await response.text()
-    let message = text
-    try {
-      const payload = JSON.parse(text) as { detail?: unknown }
-      if (typeof payload.detail === 'string') message = payload.detail
-    } catch {
-      // Keep non-JSON text as-is.
-    }
-    throw new Error(message || `Request failed (${response.status})`)
+    throw new Error(parseApiErrorText(await response.text(), response.status))
   }
   return response.json() as Promise<T>
+}
+
+export async function apiBlob(path: string, init?: RequestInit): Promise<Blob> {
+  const response = await fetch(path, init)
+  if (!response.ok) {
+    throw new Error(parseApiErrorText(await response.text(), response.status))
+  }
+  return response.blob()
 }
 
 export function normalizeTaskDetail(payload: TaskDetailResponse): TaskDetail {

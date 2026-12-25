@@ -5,8 +5,6 @@
  * is missing from, or extra in, another language fails `tsc`. The same rule is
  * checked at runtime by tests/i18n.test.ts.
  *
- * Terms follow the glossary in docs/design/redesign-draft.md, section 5.
- *
  * This module imports nothing and touches no browser global at import time,
  * so `node --test` can load it as is.
  */
@@ -40,18 +38,12 @@ const en = {
   common: {
     dismiss: 'Dismiss',
     cancel: 'Cancel',
-    back: 'Back',
   },
   topbar: {
-    tagline: 'AI code review console',
     toggleReviewList: 'Show or hide reviews',
     modelSelection: 'Model selection',
     /** Tooltip of the language switch, written in the language it switches to. */
     switchToThisLanguage: 'Switch to English',
-    switchToLight: 'Switch to light theme',
-    switchToDark: 'Switch to dark theme',
-    lightTheme: 'Light theme',
-    darkTheme: 'Dark theme',
     newReview: 'New review',
   },
   status: {
@@ -99,16 +91,8 @@ const en = {
     medium: 'Medium',
     low: 'Low',
   },
-  time: {
-    secondsAgo: (n: number) => `${n}s ago`,
-    minutesAgo: (n: number) => `${n}m ago`,
-    hoursAgo: (n: number) => `${n}h ago`,
-    daysAgo: (n: number) => `${n}d ago`,
-  },
   counts: {
     findings: (n: number) => plural(n, 'finding', 'findings'),
-    /** Where the label already says what is counted; Chinese drops the noun. */
-    findingsCompact: (n: number) => plural(n, 'finding', 'findings'),
   },
   source: {
     localChanges: (base: string | null) =>
@@ -116,7 +100,6 @@ const en = {
   },
   sidebar: {
     heading: 'Reviews',
-    notRun: 'Not run',
     empty: 'No reviews yet',
   },
   empty: {
@@ -125,17 +108,10 @@ const en = {
   },
   detail: {
     runFirstRound: 'Run first round',
-    runNextRound: 'Run next round',
-    exportSummary: 'Export summary',
     cancelRound: 'Cancel round',
     repository: 'Repository',
     agent: 'Agent',
     rounds: 'Rounds',
-    commit: 'Commit',
-    updated: 'Updated',
-    background: 'Background',
-    roundSettings: 'This round',
-    roundAgent: 'Agent',
     roundModel: 'Model',
     roundReasoning: 'Reasoning',
     roundLanguage: 'Output language',
@@ -145,14 +121,7 @@ const en = {
     reviewLangZh: 'Chinese (zh)',
   },
   result: {
-    none: 'No result yet',
     noSummary: 'This review has no structured verdict yet.',
-  },
-  tabs: {
-    results: 'Findings',
-    timeline: 'Activity',
-    rounds: 'Rounds',
-    artifacts: 'Artifacts',
   },
   findings: {
     heading: 'Findings',
@@ -210,36 +179,18 @@ const en = {
     attestationTrigger: (path: string) => `Trigger: ${path}`,
   },
   timeline: {
-    allEvents: (n: number) => `All ${plural(n, 'event', 'events')}`,
-    importantEvents: (n: number) => plural(n, 'important event', 'important events'),
     showAll: (n: number) => `Show all ${plural(n, 'event', 'events')}`,
     importantOnly: 'Important only',
     empty: 'No events yet',
-    fullOutput: 'Show full output',
   },
   rounds: {
     title: (n: number) => `Round ${n}`,
-    agent: 'Agent',
-    model: 'Model',
-    reasoning: 'Reasoning',
-    language: 'Language',
-    parseMode: 'Parser',
-    status: 'Status',
-    duration: 'Duration',
-    exitCode: 'Exit code',
-    commit: 'Commit',
-    startedAt: 'Started',
-    empty: 'No rounds yet',
   },
   artifacts: {
     empty: 'No artifacts yet',
   },
   newReview: {
     title: 'New review',
-    hintPullRequest:
-      'Fetches the pull request diff and discussion from GitHub, builds the review context, and hands it to your agent.',
-    hintLocal:
-      "Reviews a local repository's commits, staged changes and working-tree changes against its base branch.",
     source: 'What to review',
     pullRequest: 'Pull request',
     localChanges: 'Local changes',
@@ -255,7 +206,6 @@ const en = {
     reasoning: 'Reasoning',
     language: 'Output language',
     creating: 'Creating…',
-    create: 'Create review',
   },
   errors: {
     missingRepoAndPr: 'Enter a repository path and a pull request URL.',
@@ -468,17 +418,11 @@ const zhCN: Messages = {
   common: {
     dismiss: '关闭提示',
     cancel: '取消',
-    back: '返回',
   },
   topbar: {
-    tagline: 'AI 代码审查控制台',
     toggleReviewList: '切换任务列表',
     modelSelection: '模型选择',
     switchToThisLanguage: '切换到中文',
-    switchToLight: '切换到浅色主题',
-    switchToDark: '切换到深色主题',
-    lightTheme: '浅色主题',
-    darkTheme: '深色主题',
     newReview: '新建审查',
   },
   status: {
@@ -526,22 +470,14 @@ const zhCN: Messages = {
     medium: '中',
     low: '低',
   },
-  time: {
-    secondsAgo: (n) => `${n} 秒前`,
-    minutesAgo: (n) => `${n} 分钟前`,
-    hoursAgo: (n) => `${n} 小时前`,
-    daysAgo: (n) => `${n} 天前`,
-  },
   counts: {
     findings: (n) => `${n} 条问题`,
-    findingsCompact: (n) => `${n} 条`,
   },
   source: {
     localChanges: (base) => `本地变更 · ${base || '自动基准'}`,
   },
   sidebar: {
     heading: '审查任务',
-    notRun: '未运行',
     empty: '还没有审查任务',
   },
   empty: {
@@ -550,17 +486,10 @@ const zhCN: Messages = {
   },
   detail: {
     runFirstRound: '开始首轮审查',
-    runNextRound: '发起下一轮审查',
-    exportSummary: '导出摘要',
     cancelRound: '取消本轮',
     repository: '仓库',
     agent: '后端',
     rounds: '轮次',
-    commit: 'Commit',
-    updated: '更新',
-    background: '任务背景',
-    roundSettings: '本轮设置',
-    roundAgent: '后端',
     roundModel: '模型',
     roundReasoning: '推理强度',
     roundLanguage: '输出语言',
@@ -570,14 +499,7 @@ const zhCN: Messages = {
     reviewLangZh: '中文 (zh)',
   },
   result: {
-    none: '暂无结果',
     noSummary: '这个任务还没有产出结构化的审查结论。',
-  },
-  tabs: {
-    results: '审查结果',
-    timeline: '事件流',
-    rounds: '审查轮次',
-    artifacts: '产物',
   },
   findings: {
     heading: '问题列表',
@@ -635,34 +557,18 @@ const zhCN: Messages = {
     attestationTrigger: (path) => `触发路径：${path}`,
   },
   timeline: {
-    allEvents: (n) => `全部 ${n} 条事件`,
-    importantEvents: (n) => `${n} 条重要事件`,
     showAll: (n) => `显示全部 ${n} 条`,
     importantOnly: '仅看重要事件',
     empty: '暂无事件',
-    fullOutput: '查看完整输出',
   },
   rounds: {
     title: (n) => `第 ${n} 轮`,
-    agent: '后端',
-    model: '模型',
-    reasoning: '推理强度',
-    language: '语言',
-    parseMode: '解析方式',
-    status: '状态',
-    duration: '耗时',
-    exitCode: '退出码',
-    commit: 'Commit',
-    startedAt: '开始于',
-    empty: '还没有跑过任何一轮审查',
   },
   artifacts: {
     empty: '暂无产物文件',
   },
   newReview: {
     title: '新建代码审查',
-    hintPullRequest: '拉取 GitHub PR 的 diff 与讨论，编译上下文后交给 AI 后端审查。',
-    hintLocal: '审查本地仓库相对基准分支的提交、暂存区和工作区变更。',
     source: '审查来源',
     pullRequest: 'GitHub PR',
     localChanges: '本地变更',
@@ -678,7 +584,6 @@ const zhCN: Messages = {
     reasoning: '推理强度',
     language: '输出语言',
     creating: '正在创建…',
-    create: '创建审查',
   },
   errors: {
     missingRepoAndPr: '请填写仓库路径和 GitHub PR 链接。',

@@ -26,8 +26,8 @@
   --wb-mono: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Consolas, monospace;
 }
 
-html[data-ui='next'],
-html[data-ui='next'] body {
+html,
+body {
   margin: 0;
   padding: 0;
   background: var(--wb-bg);
@@ -36,6 +36,35 @@ html[data-ui='next'] body {
   font-size: 13px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid var(--wb-ac);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+code {
+  font-family: var(--wb-mono);
+}
+
+pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--wb-mono);
 }
 
 .wb-root *,
@@ -694,6 +723,8 @@ html[data-ui='next'] body {
   border: 1px solid var(--wb-border);
   border-radius: 6px;
   font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
   overflow-x: auto;
 }
 
@@ -1060,4 +1091,14 @@ html[data-ui='next'] body {
   .wb-kv-row-3 { grid-template-columns: 1fr; gap: 4px; }
   .wb-finding-compact { flex-direction: column; align-items: flex-start; }
   .wb-popover { position: fixed; left: 12px; right: 12px; top: auto; bottom: 12px; width: auto; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
