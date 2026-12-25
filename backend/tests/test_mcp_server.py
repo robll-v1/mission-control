@@ -14,15 +14,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.adapters.base import RunnerAdapter
-from app.core.context_compiler import ContextCompiler
-from app.core.db import Database
-from app.core.execution import ExecutionService
-from app.core.mission_engine import MissionEngine
-from app.core.reviewer_selection import normalize_agent_name, select_reviewer_backend
-from app.core.worktree import WorktreeManager
-from app.services.artifact_store import ArtifactStore
-from app.services.mcp_service import McpReviewService
+from agent_mission_control.adapters.base import RunnerAdapter
+from agent_mission_control.core.context_compiler import ContextCompiler
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.execution import ExecutionService
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.reviewer_selection import normalize_agent_name, select_reviewer_backend
+from agent_mission_control.core.worktree import WorktreeManager
+from agent_mission_control.services.artifact_store import ArtifactStore
+from agent_mission_control.services.mcp_service import McpReviewService
 
 
 # ── Helpers ───────────────────────────────────────────────────────────
@@ -173,7 +173,7 @@ def test_reviewer_selection_option_a_policy():
 
 
 def test_mcp_entrypoint_registers_new_five_tools(isolated_config):
-    server_module = importlib.import_module('app.mcp_server')
+    server_module = importlib.import_module('agent_mission_control.mcp_server')
     tools = asyncio.run(server_module.mcp.list_tools())
 
     by_name = {tool.name: tool for tool in tools}
@@ -369,7 +369,7 @@ def test_mcp_bounded_wait_and_abort_review(git_repo, tmp_path, isolated_config):
 
 
 def test_mcp_stdio_protocol_handshake_and_zero_stdout_pollution(tmp_path):
-    """Spawn `python -m app.mcp_server`, perform MCP initialize + tools/list,
+    """Spawn `python -m agent_mission_control.mcp_server`, perform MCP initialize + tools/list,
     and verify every single line written to stdout is strictly valid JSON-RPC."""
     env = {
         **os.environ,
@@ -378,7 +378,7 @@ def test_mcp_stdio_protocol_handshake_and_zero_stdout_pollution(tmp_path):
         'XDG_CONFIG_HOME': str(tmp_path / 'xdg'),
     }
     proc = subprocess.Popen(
-        [sys.executable, '-m', 'app.mcp_server'],
+        [sys.executable, '-m', 'agent_mission_control.mcp_server'],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

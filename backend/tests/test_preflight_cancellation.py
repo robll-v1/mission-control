@@ -15,19 +15,19 @@ import time
 
 import pytest
 
-from app.core.context_compiler import ContextCompiler
-from app.core.db import Database
-from app.core.execution import (
+from agent_mission_control.core.context_compiler import ContextCompiler
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.execution import (
     ActiveProcess,
     ExecutionService,
     PreflightError,
     RoundCancelledError,
 )
-from app.core.mission_engine import MissionEngine
-from app.core.models import TaskStatus
-from app.core.worktree import WorktreeManager
-from app.services.artifact_store import ArtifactStore
-from app.services.local_review_service import build_local_review_source
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import TaskStatus
+from agent_mission_control.core.worktree import WorktreeManager
+from agent_mission_control.services.artifact_store import ArtifactStore
+from agent_mission_control.services.local_review_service import build_local_review_source
 
 SLEEP_30 = [sys.executable, '-c', 'import time; time.sleep(30)']
 QUICK_OK = [sys.executable, '-c', '']
@@ -545,7 +545,7 @@ def test_terminate_never_signals_a_process_that_was_already_reaped(monkeypatch):
     """
     import subprocess
 
-    import app.core.execution as execution_module
+    import agent_mission_control.core.execution as execution_module
 
     proc = subprocess.Popen([sys.executable, '-c', ''], start_new_session=True)
     proc.wait(timeout=10)

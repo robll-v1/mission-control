@@ -15,9 +15,9 @@ from pathlib import Path
 
 import pytest
 
-import app.cli as cli
-import app.sdk as sdk
-from app.adapters.base import AdapterEvent
+import agent_mission_control.cli as cli
+import agent_mission_control.sdk as sdk
+from agent_mission_control.adapters.base import AdapterEvent
 
 CLEAR_TEXT = (
     '## Review Summary\n\n'

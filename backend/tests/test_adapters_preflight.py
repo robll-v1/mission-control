@@ -5,9 +5,9 @@ import os
 
 import pytest
 
-from app.adapters import AVAILABLE_BACKENDS, get_adapter
-from app.core.execution import BackendUnavailableError, ExecutionService, PreflightError
-from app.core.models import Task
+from agent_mission_control.adapters import AVAILABLE_BACKENDS, get_adapter
+from agent_mission_control.core.execution import BackendUnavailableError, ExecutionService, PreflightError
+from agent_mission_control.core.models import Task
 
 
 def _task(backend: str, tmp_path) -> Task:
@@ -46,7 +46,7 @@ def test_probe_command_starts_with_the_declared_executable(backend, tmp_path):
 
 def test_preflight_reports_the_program_name_not_the_backend_key(tmp_path, monkeypatch):
     """A missing claude-code must complain about `claude`, not `claude-code`."""
-    import app.core.execution as execution_module
+    import agent_mission_control.core.execution as execution_module
 
     monkeypatch.setattr(execution_module.shutil, 'which', lambda *_a, **_k: None)
     monkeypatch.setattr(execution_module, 'resolve_executable', lambda name: name)
@@ -75,7 +75,7 @@ def test_unknown_backend_raises_backend_unavailable_not_keyerror(tmp_path):
 
 def test_cli_backend_map_comes_from_the_adapter_registry():
     """cli.py used to hardcode its own copy, which drifted from the engine's."""
-    from app.cli import _backend_executables
+    from agent_mission_control.cli import _backend_executables
 
     mapping = _backend_executables()
     for backend in AVAILABLE_BACKENDS:

@@ -6,19 +6,19 @@ import sys
 
 import pytest
 
-from app import cli
-from app.core.finding_tracker import compute_fingerprint
-from app.core.models import ReviewFinding, ReviewResult, ReviewVerdict, Task, TrackedFinding
-from app.core.policy import (
+from agent_mission_control import cli
+from agent_mission_control.core.finding_tracker import compute_fingerprint
+from agent_mission_control.core.models import ReviewFinding, ReviewResult, ReviewVerdict, Task, TrackedFinding
+from agent_mission_control.core.gate_policy import (
     SuppressionRule,
     evaluate_policy,
     load_effective_fail_on,
     load_suppression_rules,
     normalize_fail_on,
 )
-from app.sdk import ReviewEngine, ReviewReport
-from app.services.review_history import StoredFinding
-from app.services.sarif_exporter import jury_result_to_sarif, report_to_sarif
+from agent_mission_control.sdk import ReviewEngine, ReviewReport
+from agent_mission_control.services.review_history import StoredFinding
+from agent_mission_control.services.sarif_exporter import jury_result_to_sarif, report_to_sarif
 
 
 def _finding(severity="high", **kwargs):
@@ -273,7 +273,7 @@ def test_sdk_error_still_reports_failed_gate_with_fail_on_none(tmp_path, isolate
 def test_cli_fail_on_exit_code_for_standard_and_jury(tmp_path, isolated_config, monkeypatch, capsys, jury, severity, expected_code):
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".amc.yaml").write_text("review:\n  fail_on: none\n", encoding="utf-8")
-    monkeypatch.setattr("app.cli._backend_executables", lambda: {"codex": "codex", "claude-code": "claude"})
+    monkeypatch.setattr("agent_mission_control.cli._backend_executables", lambda: {"codex": "codex", "claude-code": "claude"})
     monkeypatch.setattr("shutil.which", lambda _cmd: "/usr/bin/fake")
     finding = ReviewFinding(severity=severity, path="src/a.py", category="bug", summary="Finding")
     _mock_review_backend(monkeypatch, verdict=ReviewVerdict.CONCERNS, findings=[finding])
@@ -289,7 +289,7 @@ def test_cli_fail_on_exit_code_for_standard_and_jury(tmp_path, isolated_config, 
                     "findings": [{"severity": severity, "path": "src/a.py", "category": "bug", "title": "Finding"}],
                 }
 
-        monkeypatch.setattr("app.services.blind_jury_service.BlindJuryService", FakeJury)
+        monkeypatch.setattr("agent_mission_control.services.blind_jury_service.BlindJuryService", FakeJury)
     argv = [
         "amc", "review", "https://github.com/example/project/pull/1", "--repo", str(tmp_path),
         "--backend", "codex", "--format", "json", "--exit-code", "--fail-on", "high",

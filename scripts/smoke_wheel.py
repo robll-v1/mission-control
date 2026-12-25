@@ -2,7 +2,7 @@
 """Verify a built agent-mission-control wheel in an isolated no-Node environment.
 
 Checks performed:
-1. Wheel archive contains bundled React UI (`app/static/ui/index.html` + assets)
+1. Wheel archive contains bundled React UI (`agent_mission_control/static/ui/index.html` + assets)
    and excludes test suites / node_modules.
 2. Fresh venv outside the repository installs the wheel cleanly.
 3. With `node` and `npm` stripped from PATH and isolated `AMC_DATA_DIR` /
@@ -47,8 +47,8 @@ def _path_without_node(raw_path: str) -> str:
 def check_wheel_contents(wheel_path: Path) -> None:
     with zipfile.ZipFile(wheel_path, 'r') as zf:
         names = zf.namelist()
-    assert 'app/static/ui/index.html' in names, 'Wheel is missing bundled app/static/ui/index.html'
-    assets = [n for n in names if n.startswith('app/static/ui/assets/') and (n.endswith('.js') or n.endswith('.css'))]
+    assert 'agent_mission_control/static/ui/index.html' in names, 'Wheel is missing bundled agent_mission_control/static/ui/index.html'
+    assets = [n for n in names if n.startswith('agent_mission_control/static/ui/assets/') and (n.endswith('.js') or n.endswith('.css'))]
     assert len(assets) >= 2, f'Wheel is missing bundled JS/CSS assets: {assets}'
     bad = [n for n in names if n.startswith('tests/') or '/tests/' in n or 'node_modules/' in n]
     assert not bad, f'Wheel leaked forbidden files: {bad[:5]}'

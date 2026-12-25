@@ -10,15 +10,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.context_compiler import ContextCompiler
-from app.core.db import Database
-from app.core.execution import ExecutionService
-from app.core.mission_engine import MissionEngine
-from app.core.models import FindingStatus, TrackedFinding
-from app.core.worktree import WorktreeManager
-from app.services.artifact_store import ArtifactStore
-from app.services.blind_jury_service import BlindJuryService
-from app.services.verification_service import VerificationService
+from agent_mission_control.core.context_compiler import ContextCompiler
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.execution import ExecutionService
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import FindingStatus, TrackedFinding
+from agent_mission_control.core.worktree import WorktreeManager
+from agent_mission_control.services.artifact_store import ArtifactStore
+from agent_mission_control.services.blind_jury_service import BlindJuryService
+from agent_mission_control.services.verification_service import VerificationService
 
 
 def _make_pair(git_repo, tmp_path):
@@ -207,7 +207,7 @@ def test_real_subprocess_holds_and_releases_sqlite_task_lease(tmp_path):
     db = Database(db_path)
     holder_script = (
         "import sys, time; "
-        "from app.core.db import Database; "
+        "from agent_mission_control.core.db import Database; "
         "db = Database(sys.argv[1]); "
         "ok = db.acquire_task_lease('t-mp', 'child-owner', 'review'); "
         "print('ACQUIRED' if ok else 'FAILED', flush=True); "
@@ -255,8 +255,8 @@ def test_recovery_and_orphan_pruning_skip_tasks_held_by_live_cross_process_lease
     git_repo, tmp_path, isolated_config
 ):
     """Codex Audit 1 P1 repro: Web startup must not interrupt or prune an active MCP/CLI review."""
-    from app.core.models import Run, TaskStatus
-    from app.core.recovery import recover_stale_tasks
+    from agent_mission_control.core.models import Run, TaskStatus
+    from agent_mission_control.core.recovery import recover_stale_tasks
 
     db_web, db_mcp, mission_web, mission_mcp, artifacts, worktrees, contexts, exec_web, exec_mcp, task = _make_pair(
         git_repo, tmp_path

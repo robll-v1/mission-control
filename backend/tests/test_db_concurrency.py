@@ -1,4 +1,4 @@
-"""Concurrency regression tests for app.core.db.Database.
+"""Concurrency regression tests for agent_mission_control.core.db.Database.
 
 One connection is shared by the request threadpool, the SSE generator, and the
 review/validation worker threads. Without serialization this raises
@@ -15,8 +15,8 @@ import time
 
 import pytest
 
-from app.core.db import Database
-from app.core.models import Event, EventLevel, Run, Task
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.models import Event, EventLevel, Run, Task
 
 
 def _task(**kw) -> Task:

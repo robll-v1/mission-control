@@ -13,13 +13,13 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.api import routes_tasks
-from app.core.context_compiler import CompiledContext, ContextCompiler
-from app.core.db import SCHEMA_VERSION, Database
-from app.core.execution import ExecutionService
-from app.core.finding_tracker import FindingTracker
-from app.core.mission_engine import MissionEngine
-from app.core.models import (
+from agent_mission_control.api import routes_tasks
+from agent_mission_control.core.context_compiler import CompiledContext, ContextCompiler
+from agent_mission_control.core.db import SCHEMA_VERSION, Database
+from agent_mission_control.core.execution import ExecutionService
+from agent_mission_control.core.finding_tracker import FindingTracker
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import (
     FindingStatus,
     ReviewFinding,
     ReviewResult,
@@ -27,10 +27,10 @@ from app.core.models import (
     Run,
     Task,
 )
-from app.core.worktree import WorktreeManager
-from app.services.artifact_store import ArtifactStore
-from app.services.local_review_service import build_local_review_source, capture_local_snapshot
-from app.services.review_result_service import ReviewResultService
+from agent_mission_control.core.worktree import WorktreeManager
+from agent_mission_control.services.artifact_store import ArtifactStore
+from agent_mission_control.services.local_review_service import build_local_review_source, capture_local_snapshot
+from agent_mission_control.services.review_result_service import ReviewResultService
 
 
 def _wait_until(predicate, timeout: float = 10.0) -> bool:
@@ -588,7 +588,7 @@ class _FakeJsonAgentAdapter:
         return [sys.executable, '-c', f'import sys; print({payload!r})']
 
     def parse_stdout_line(self, line: str):
-        from app.adapters.base import AdapterEvent
+        from agent_mission_control.adapters.base import AdapterEvent
         try:
             obj = json.loads(line)
         except Exception:
@@ -784,7 +784,7 @@ def test_migration_backup_is_excluded_from_local_snapshot(git_repo):
 
 
 def test_save_findings_rolls_back_atomically_on_constraint_error(tmp_path):
-    from app.core.models import TrackedFinding
+    from agent_mission_control.core.models import TrackedFinding
 
     db = Database(str(tmp_path / 'atomic.db'))
     mission = MissionEngine(db)
@@ -959,8 +959,8 @@ def test_empty_output_round_does_not_mark_likely_fixed_and_rename_tracks_properl
 
 def test_codex_recorded_jsonl_fixtures_parse_and_track_end_to_end():
     """Contract test using sanitized JSONL streams captured from live codex-cli 0.169.0."""
-    from app.adapters.codex_adapter import CodexAdapter
-    from app.core.models import Event
+    from agent_mission_control.adapters.codex_adapter import CodexAdapter
+    from agent_mission_control.core.models import Event
 
     fixtures_dir = Path(__file__).parent / 'fixtures' / 'agents' / 'codex'
     r1_lines = (fixtures_dir / 'v0.169.0-round1-concerns.jsonl').read_text(encoding='utf-8').splitlines()
@@ -1069,7 +1069,7 @@ def test_unclosed_trailing_json_and_4301_digit_line_do_not_break_parsing():
 
 def test_upgrade_preserves_resolved_without_sync_state_and_snapshot_diff_after_head_advances(git_repo, tmp_path):
     import subprocess as _sp
-    from app.core.models import TrackedFinding
+    from agent_mission_control.core.models import TrackedFinding
 
     # 1. Pre-finding_sync_state DB with an already-resolved Round 1 finding must not reopen on read
     db = Database(str(tmp_path / 'pre_sync.db'))

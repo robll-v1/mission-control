@@ -10,13 +10,13 @@ from pathlib import Path
 
 import pytest
 
-# Tests import the app package the same way the CLI and uvicorn do.
+# Tests import the agent_mission_control package the same way the CLI and uvicorn do.
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
 # Isolate the process-wide default AMC_DATA_DIR before any test imports
-# `app.api.app`, so pytest never reads, mutates, or migrates the developer's
+# `agent_mission_control.api.app`, so pytest never reads, mutates, or migrates the developer's
 # real application data directory. Also allow FastAPI TestClient's default
 # `testserver` Host strictly inside pytest (never in production code).
 os.environ.setdefault('AMC_ALLOWED_HOSTS', 'testserver')

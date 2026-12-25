@@ -7,14 +7,14 @@ import sys
 import pytest
 from fastapi.testclient import TestClient
 
-from app.api import app as app_module
-from app.core.db import Database
-from app.core.models import (
+from agent_mission_control.api import app as app_module
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.models import (
     FindingAttestation, FindingStatus, ReviewResult, ReviewVerdict, Run, Task,
     TaskStatus, TrackedFinding,
 )
-from app.services.markdown_exporter import task_to_markdown
-from app.services.stats_service import compute_review_stats
+from agent_mission_control.services.markdown_exporter import task_to_markdown
+from agent_mission_control.services.stats_service import compute_review_stats
 
 
 def _task(db, *, task_id, repo, verdict='concerns', status='completed', source='local'):
@@ -123,8 +123,8 @@ def test_stats_api(monkeypatch, tmp_path):
 
 
 def test_amc_stats_text_and_json(isolated_config, monkeypatch, capsys, tmp_path):
-    from app.cli import main
-    from app.core.db import Database
+    from agent_mission_control.cli import main
+    from agent_mission_control.core.db import Database
 
     db_path = isolated_config / 'stats.sqlite'
     monkeypatch.setenv('AMC_DB_PATH', str(db_path))

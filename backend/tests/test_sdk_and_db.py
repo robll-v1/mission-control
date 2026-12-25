@@ -5,11 +5,11 @@ import time
 
 import pytest
 
-from app.core.db import Database
-from app.core.mission_engine import MissionEngine
-from app.core.models import ReviewResult, ReviewVerdict, Run, TaskStatus
-from app.sdk import ReviewEngine
-from app.services.review_history import ReviewHistoryStore, ReviewRecord, StoredFinding
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import ReviewResult, ReviewVerdict, Run, TaskStatus
+from agent_mission_control.sdk import ReviewEngine
+from agent_mission_control.services.review_history import ReviewHistoryStore, ReviewRecord, StoredFinding
 
 
 # --- model resolution ------------------------------------------------------
@@ -250,7 +250,7 @@ def test_wait_for_completion_waits_for_worker_cleanup(tmp_path, isolated_config,
         with engine._execution._lock:
             engine._execution._active.pop(task.id, None)
 
-    monkeypatch.setattr('app.sdk._sleep', finish_worker)
+    monkeypatch.setattr('agent_mission_control.sdk._sleep', finish_worker)
 
     completed = engine.wait_for_completion(task.id, timeout_sec=1, poll_interval=0.001)
 
@@ -275,7 +275,7 @@ def test_list_runs_is_ordered_by_round_index(tmp_path):
 
 
 def test_latest_result_picks_the_highest_round(tmp_path):
-    from app.services.review_result_service import ReviewResultService
+    from agent_mission_control.services.review_result_service import ReviewResultService
 
     db = Database(str(tmp_path / 'amc.db'))
     mission = MissionEngine(db)
@@ -306,7 +306,7 @@ def test_review_inline_persists_run_and_latest_result(tmp_path, git_repo, isolat
     )
 
     # Stub the config + HTTP call so the test needs no network or credentials.
-    from app.adapters import direct_api_adapter
+    from agent_mission_control.adapters import direct_api_adapter
 
     monkeypatch.setattr(
         direct_api_adapter, 'resolve_direct_api_config',
@@ -342,7 +342,7 @@ def test_review_inline_persists_run_and_latest_result(tmp_path, git_repo, isolat
 
 
 def test_mode_lookup_searches_all_retained_history(tmp_path):
-    from app.services.review_history import ReviewHistoryStore, ReviewRecord, StoredFinding
+    from agent_mission_control.services.review_history import ReviewHistoryStore, ReviewRecord, StoredFinding
 
     store = ReviewHistoryStore(str(tmp_path))
     finding = StoredFinding(severity='high', path='a.py', summary='retain this issue')

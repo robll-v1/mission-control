@@ -1,8 +1,8 @@
 """Regression tests for Codex Audit 2 fixes (ModelFilter namespaced IDs & diff truncation)."""
 from __future__ import annotations
 
-from app.core.backend_detector import ModelFilter
-from app.core.context_compiler import ContextCompiler
+from agent_mission_control.core.backend_detector import ModelFilter
+from agent_mission_control.core.context_compiler import ContextCompiler
 
 
 def test_model_filter_prioritizes_provider_prefixed_models_and_excludes_leaf_previews():

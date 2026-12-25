@@ -9,9 +9,9 @@ import json
 
 import pytest
 
-from app.adapters import get_adapter
-from app.core.models import Event, Run, Task
-from app.services.review_result_service import ReviewResultService
+from agent_mission_control.adapters import get_adapter
+from agent_mission_control.core.models import Event, Run, Task
+from agent_mission_control.services.review_result_service import ReviewResultService
 
 
 def _task(tmp_path):

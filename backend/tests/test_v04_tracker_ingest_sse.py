@@ -10,14 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from app.api import routes_stream
-from app.core import finding_tracker, github_ingest
-from app.core.db import Database
-from app.core.context_compiler import ContextCompiler
-from app.core.event_bus import EventBus
-from app.core.finding_tracker import DiffRevisionState, FindingTracker, _project_old_line, diff_modified_ranges
-from app.core.mission_engine import MissionEngine
-from app.core.models import FindingStatus, ReviewFinding, ReviewResult, ReviewVerdict, Run, Task, TrackedFinding
+from agent_mission_control.api import routes_stream
+from agent_mission_control.core import finding_tracker, github_ingest
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.context_compiler import ContextCompiler
+from agent_mission_control.core.event_bus import EventBus
+from agent_mission_control.core.finding_tracker import DiffRevisionState, FindingTracker, _project_old_line, diff_modified_ranges
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import FindingStatus, ReviewFinding, ReviewResult, ReviewVerdict, Run, Task, TrackedFinding
 
 
 def test_pull_request_file_list_paginates_101_files_and_marks_cap(monkeypatch):

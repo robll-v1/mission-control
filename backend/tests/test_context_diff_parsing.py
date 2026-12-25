@@ -5,7 +5,7 @@ paths containing spaces (git terminates those header paths with a tab).
 """
 from __future__ import annotations
 
-from app.core.context_compiler import ContextCompiler
+from agent_mission_control.core.context_compiler import ContextCompiler
 
 SPACE_FILE_SECTION = (
     'diff --git a/my file with space.txt b/my file with space.txt\n'

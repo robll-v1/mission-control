@@ -6,13 +6,13 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from app.api import routes_tasks
-from app.api.routes_tasks import create_task
-from app.core.context_compiler import ContextCompiler
-from app.core.db import Database
-from app.core.mission_engine import MissionEngine
-from app.schemas.task import CreateTaskRequest
-from app.services.artifact_store import ArtifactStore
+from agent_mission_control.api import routes_tasks
+from agent_mission_control.api.routes_tasks import create_task
+from agent_mission_control.core.context_compiler import ContextCompiler
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.schemas.task import CreateTaskRequest
+from agent_mission_control.services.artifact_store import ArtifactStore
 
 
 @pytest.fixture

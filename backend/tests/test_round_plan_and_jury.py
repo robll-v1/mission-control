@@ -12,13 +12,13 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from app.adapters.base import RunnerAdapter
-from app.core.context_compiler import ContextCompiler
-from app.core.db import Database
-from app.core.execution import ExecutionService
-from app.core.finding_tracker import DiffRevisionState
-from app.core.mission_engine import MissionEngine
-from app.core.models import (
+from agent_mission_control.adapters.base import RunnerAdapter
+from agent_mission_control.core.context_compiler import ContextCompiler
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.execution import ExecutionService
+from agent_mission_control.core.finding_tracker import DiffRevisionState
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import (
     AttestationStance,
     FindingStatus as TrackedStatus,
     ReviewFinding,
@@ -27,18 +27,18 @@ from app.core.models import (
     Run,
     TaskStatus,
 )
-from app.core.round_plan import (
+from agent_mission_control.core.round_plan import (
     RoundPlan,
     compute_round_disposition,
     evaluate_continuation,
 )
-from app.core.worktree import WorktreeManager
-from app.sdk import ReviewEngine
-from app.services.artifact_store import ArtifactStore
-from app.services.blind_jury_service import BlindJuryService, merge_jury_findings
-from app.services.local_review_service import build_local_review_source
-from app.services.mcp_service import McpReviewService
-from app.services.review_history import StoredFinding
+from agent_mission_control.core.worktree import WorktreeManager
+from agent_mission_control.sdk import ReviewEngine
+from agent_mission_control.services.artifact_store import ArtifactStore
+from agent_mission_control.services.blind_jury_service import BlindJuryService, merge_jury_findings
+from agent_mission_control.services.local_review_service import build_local_review_source
+from agent_mission_control.services.mcp_service import McpReviewService
+from agent_mission_control.services.review_history import StoredFinding
 
 
 class _FakeAdapter(RunnerAdapter):
@@ -469,8 +469,8 @@ def test_blind_jury_degrades_gracefully_on_falsification_failure_and_supports_ab
 
 
 def test_mcp_and_rest_api_blind_jury_integration(git_repo, tmp_path, isolated_config):
-    from app.api import app as api_app_mod
-    from app.api import routes_control, routes_tasks
+    from agent_mission_control.api import app as api_app_mod
+    from agent_mission_control.api import routes_control, routes_tasks
 
     db, mission, artifacts, worktrees, contexts, task = _make_jury_env(git_repo, tmp_path)
     shared_payload = {
@@ -711,7 +711,7 @@ def test_cli_jury_rejects_verify_with_and_checks_jurors_not_default_backend(
 ):
     """Codex P2 repros: reject --jury --verify-with; allow --jury when default backend is absent."""
     import argparse
-    from app import cli
+    from agent_mission_control import cli
 
     (git_repo / 'dirty.py').write_text('x = 1\n', encoding='utf-8')
 
@@ -746,7 +746,7 @@ def test_cli_jury_rejects_verify_with_and_checks_jurors_not_default_backend(
             fake_called['jurors'] = backends
             return {'ok': True, 'verdict': 'clear', 'passed': True, 'jurors': backends or ['codex', 'claude-code']}
 
-    monkeypatch.setattr('app.services.blind_jury_service.BlindJuryService', _FakeJuryService)
+    monkeypatch.setattr('agent_mission_control.services.blind_jury_service.BlindJuryService', _FakeJuryService)
     args_jury = argparse.Namespace(
         pr_url=None, repo=str(git_repo), base='main', backend='opencode', model=None, reasoning=None,
         focus='', rounds=1, timeout=60, full=False, format='json', exit_code=False,
@@ -761,8 +761,8 @@ def test_cli_jury_rejects_verify_with_and_checks_jurors_not_default_backend(
 
 
 def test_cli_report_to_json_includes_likely_fixed_findings():
-    from app.cli import _report_to_json
-    from app.sdk import ReviewReport
+    from agent_mission_control.cli import _report_to_json
+    from agent_mission_control.sdk import ReviewReport
 
     lf = StoredFinding(severity='critical', path='notes.py', line=24, summary='SQL injection')
     report = ReviewReport(

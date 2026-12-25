@@ -9,15 +9,15 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from app.adapters.base import AdapterEvent, RunnerAdapter
-from app.adapters.claude_code_adapter import ClaudeCodeAdapter
-from app.adapters.codex_adapter import CodexAdapter
-from app.adapters.copilot_adapter import CopilotAdapter
-from app.core.context_compiler import ContextCompiler
-from app.core.db import Database
-from app.core.execution import ExecutionService
-from app.core.mission_engine import MissionEngine
-from app.core.models import (
+from agent_mission_control.adapters.base import AdapterEvent, RunnerAdapter
+from agent_mission_control.adapters.claude_code_adapter import ClaudeCodeAdapter
+from agent_mission_control.adapters.codex_adapter import CodexAdapter
+from agent_mission_control.adapters.copilot_adapter import CopilotAdapter
+from agent_mission_control.core.context_compiler import ContextCompiler
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.execution import ExecutionService
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import (
     FindingStatus,
     ReviewResult,
     ReviewVerdict,
@@ -25,14 +25,14 @@ from app.core.models import (
     TaskStatus,
     TrackedFinding,
 )
-from app.core.proc import run_managed_line_process
-from app.core.worktree import WorktreeManager
-from app.services.artifact_store import ArtifactStore
-from app.services.blind_jury_service import BlindJuryService
-from app.services.local_review_service import build_local_review_source
-from app.services.mcp_service import McpReviewService
-from app.services.review_result_service import ReviewResultService
-from app.services.verification_service import VerificationService
+from agent_mission_control.core.proc import run_managed_line_process
+from agent_mission_control.core.worktree import WorktreeManager
+from agent_mission_control.services.artifact_store import ArtifactStore
+from agent_mission_control.services.blind_jury_service import BlindJuryService
+from agent_mission_control.services.local_review_service import build_local_review_source
+from agent_mission_control.services.mcp_service import McpReviewService
+from agent_mission_control.services.review_result_service import ReviewResultService
+from agent_mission_control.services.verification_service import VerificationService
 
 
 def _pid_is_alive(pid: int) -> bool:

@@ -6,7 +6,7 @@ FastAPI service for PR review task management, multi-round review execution, rea
 
 - `api/` — REST routes: task CRUD, review control (start/abort/validate), SSE streaming, artifact export
 - `adapters/` — Agent backend adapters (opencode CLI integration)
-- `core/` — Mission engine (task lifecycle), execution service (subprocess management), context compiler (keyword extraction, candidate file scoring), worktree manager (git worktree isolation), review policy (static mode command blocking)
+- `core/` — Mission engine (task lifecycle), execution service (subprocess management), context compiler (keyword extraction, candidate file scoring), worktree manager (git worktree isolation), command guard (static mode command blocking), gate policy (severity gating & suppressions)
 - `services/` — Review result extraction, diff generation, summary export, artifact storage
 - `schemas/` — Pydantic request/response models
 

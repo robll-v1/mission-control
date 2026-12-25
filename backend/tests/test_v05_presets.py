@@ -5,7 +5,7 @@ from argparse import Namespace
 
 import pytest
 
-from app.core.presets import BUILTIN_PRESETS, load_presets, merge_preset_options, resolve_preset
+from agent_mission_control.core.presets import BUILTIN_PRESETS, load_presets, merge_preset_options, resolve_preset
 
 
 def test_builtin_presets_have_sharp_guidance():
@@ -75,7 +75,7 @@ def test_merge_preset_options_explicit_includes_override_and_excludes_union():
 
 
 def test_sdk_create_task_applies_and_records_preset(tmp_path, git_repo, isolated_config):
-    from app.sdk import ReviewEngine
+    from agent_mission_control.sdk import ReviewEngine
 
     (git_repo / '.amc.yaml').write_text('review:\n  presets:\n    team_sec:\n      description: Repo security\n      focus: Check auth boundary\n      include_paths: [a.txt]\n      exclude_paths: [ignored/**]\n', encoding='utf-8')
     engine = ReviewEngine(db_path=str(tmp_path / 'db.sqlite'), runtime_root=str(tmp_path / 'runtime'), backend='opencode')
@@ -89,7 +89,7 @@ def test_sdk_create_task_applies_and_records_preset(tmp_path, git_repo, isolated
 
 
 def test_sdk_review_forwards_preset_to_task_creation(tmp_path, git_repo, isolated_config, monkeypatch):
-    from app.sdk import ReviewEngine
+    from agent_mission_control.sdk import ReviewEngine
 
     engine = ReviewEngine(db_path=str(tmp_path / 'db.sqlite'), runtime_root=str(tmp_path / 'runtime'), backend='opencode')
     seen = {}
@@ -106,7 +106,7 @@ def test_sdk_review_forwards_preset_to_task_creation(tmp_path, git_repo, isolate
 
 def test_cli_list_presets_text_and_json(tmp_path, isolated_config, monkeypatch, capsys):
     import sys
-    from app import cli
+    from agent_mission_control import cli
 
     (tmp_path / '.amc.yaml').write_text('review:\n  presets:\n    team:\n      description: Team\n      focus: Check team code\n', encoding='utf-8')
     for fmt in ('markdown', 'json'):
@@ -120,7 +120,7 @@ def test_cli_list_presets_text_and_json(tmp_path, isolated_config, monkeypatch, 
 
 
 def test_cli_invalid_preset_exits_two_before_agent_preflight(tmp_path, isolated_config, monkeypatch, capsys):
-    from app import cli
+    from agent_mission_control import cli
 
     args = Namespace(
         repo=str(tmp_path), pr_url='https://github.com/org/repo/pull/1', base=None,
@@ -135,7 +135,7 @@ def test_cli_invalid_preset_exits_two_before_agent_preflight(tmp_path, isolated_
 
 
 def test_mcp_start_review_rejects_unknown_preset_cleanly(tmp_path, isolated_config):
-    from app.services.mcp_service import McpReviewService
+    from agent_mission_control.services.mcp_service import McpReviewService
 
     service = object.__new__(McpReviewService)
     result = service.start_review(repo_path=str(tmp_path), preset='missing')
@@ -146,9 +146,9 @@ def test_mcp_start_review_rejects_unknown_preset_cleanly(tmp_path, isolated_conf
 @pytest.mark.parametrize('jury', [False, True])
 def test_cli_preset_is_forwarded_for_standard_and_jury(tmp_path, isolated_config, monkeypatch, capsys, jury):
     import shutil
-    from app import cli
-    from app.core.models import ReviewVerdict
-    from app.sdk import ReviewReport
+    from agent_mission_control import cli
+    from agent_mission_control.core.models import ReviewVerdict
+    from agent_mission_control.sdk import ReviewReport
 
     seen = {}
     class FakeEngine:
@@ -164,15 +164,15 @@ def test_cli_preset_is_forwarded_for_standard_and_jury(tmp_path, isolated_config
             seen.update(kwargs)
             return type('Task', (), {'id': 'id'})()
 
-    monkeypatch.setattr('app.sdk.ReviewEngine', FakeEngine)
+    monkeypatch.setattr('agent_mission_control.sdk.ReviewEngine', FakeEngine)
     monkeypatch.setattr(cli, '_backend_executables', lambda: {'codex': 'codex', 'claude-code': 'claude'} if jury else {'opencode': 'opencode'})
     monkeypatch.setattr(shutil, 'which', lambda _cmd: '/bin/agent')
     monkeypatch.setattr(cli, '_is_packaged_mode', lambda _root: True)
     monkeypatch.setattr(cli, '_root_dir', lambda: '/')
     if jury:
-        import app.adapters
-        from app.services import blind_jury_service
-        monkeypatch.setattr(app.adapters, 'get_adapter', lambda _name, **_kwargs: object())
+        import agent_mission_control.adapters
+        from agent_mission_control.services import blind_jury_service
+        monkeypatch.setattr(agent_mission_control.adapters, 'get_adapter', lambda _name, **_kwargs: object())
         class FakeJury:
             def __init__(self, **_kwargs): pass
             def run_jury_sync(self, *_args, **_kwargs): return {'ok': True, 'passed': True, 'verdict': 'clear', 'jurors': ['codex', 'claude-code']}
@@ -194,8 +194,8 @@ def test_cli_preset_is_forwarded_for_standard_and_jury(tmp_path, isolated_config
 def test_mcp_start_review_passes_resolved_preset_into_task_creation(tmp_path, isolated_config, monkeypatch):
     import threading
     from types import SimpleNamespace
-    from app.services.mcp_service import McpReviewService
-    from app.core.models import TaskStatus
+    from agent_mission_control.services.mcp_service import McpReviewService
+    from agent_mission_control.core.models import TaskStatus
 
     service = object.__new__(McpReviewService)
     service._detect_all = lambda: [SimpleNamespace(name='codex')]
@@ -233,7 +233,7 @@ def test_mcp_start_review_passes_resolved_preset_into_task_creation(tmp_path, is
 
 def test_mcp_existing_task_rejects_presets_with_path_filters(tmp_path, isolated_config):
     from types import SimpleNamespace
-    from app.services.mcp_service import McpReviewService
+    from agent_mission_control.services.mcp_service import McpReviewService
 
     (tmp_path / '.amc.yaml').write_text('''review:
   presets:
@@ -251,7 +251,7 @@ def test_mcp_existing_task_rejects_presets_with_path_filters(tmp_path, isolated_
 
 
 def test_mcp_existing_jury_task_rejects_preset_explicitly():
-    from app.services.mcp_service import McpReviewService
+    from agent_mission_control.services.mcp_service import McpReviewService
 
     service = object.__new__(McpReviewService)
     result = service.run_blind_jury(task_id='existing', preset='security')
@@ -261,7 +261,7 @@ def test_mcp_existing_jury_task_rejects_preset_explicitly():
 
 def test_cli_list_presets_validates_repo_rejects_sarif_and_honors_output(tmp_path, isolated_config, monkeypatch, capsys):
     import sys
-    from app import cli
+    from agent_mission_control import cli
 
     missing = tmp_path / 'does-not-exist'
     monkeypatch.setattr(sys, 'argv', ['amc', 'review', '--repo', str(missing), '--list-presets'])

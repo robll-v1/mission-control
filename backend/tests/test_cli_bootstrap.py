@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import app.cli as cli
+import agent_mission_control.cli as cli
 
 
 @pytest.fixture(autouse=True)
@@ -51,7 +51,7 @@ def _register_fake_identity(monkeypatch, root: Path, pid: int, *, start_time='Su
     identity = {
         'pid': pid,
         'start_time': start_time,
-        'command': f'uvicorn app.api.app:app --app-dir {root / "backend"} --port 18160',
+        'command': f'uvicorn agent_mission_control.api.app:app --app-dir {root / "backend"} --port 18160',
         'session_id': pid,
         'pgid': pid,
         'source': 'ps',
@@ -67,9 +67,9 @@ def _write_verified_backend(run_dir: Path, root: Path, pid=12345, port=18160):
         'pid': pid,
         'root': str(root.resolve()),
         'port': port,
-        'signature': ['app.api.app:app', '--app-dir', str(root / 'backend'), '--port', str(port)],
+        'signature': ['agent_mission_control.api.app:app', '--app-dir', str(root / 'backend'), '--port', str(port)],
         'start_time': 'Sun Oct 26 09:11:00 2025',
-        'command': f'uvicorn app.api.app:app --app-dir {root / "backend"} --port {port}',
+        'command': f'uvicorn agent_mission_control.api.app:app --app-dir {root / "backend"} --port {port}',
         'session_id': pid,
         'pgid': pid,
         'parent_pid': None,
@@ -358,7 +358,7 @@ def test_backend_identity_allows_macos_python_launcher_rewrite(tmp_path, monkeyp
     src = _source_root(spaced_root)
     monkeypatch.setenv('AMC_ROOT', str(src))
     pid, port = 54322, 18160
-    tail = f'app.api.app:app --app-dir {src / "backend"} --host 127.0.0.1 --port {port}'
+    tail = f'agent_mission_control.api.app:app --app-dir {src / "backend"} --host 127.0.0.1 --port {port}'
     identity = {
         'pid': pid,
         'start_time': 'Sun Oct 26 09:11:00 2025',
@@ -497,7 +497,7 @@ def test_windows_process_query_and_taskkill_are_mocked(tmp_path, monkeypatch):
     import shutil
     monkeypatch.setattr(shutil, 'which', lambda _name: 'powershell.exe')
     pid, port = 56789, 18160
-    command = f'uvicorn app.api.app:app --app-dir {src / "backend"} --port {port}'
+    command = f'uvicorn agent_mission_control.api.app:app --app-dir {src / "backend"} --port {port}'
     query = subprocess.CompletedProcess([], 0, stdout=(
         '{"CreationDate":"2025-10-26T09:11:00.000000+000",'
         f'"CommandLine":{json.dumps(command)},"ParentProcessId":4321}}'

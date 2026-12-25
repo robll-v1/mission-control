@@ -6,14 +6,14 @@ import time
 
 import pytest
 
-from app.core.context_compiler import ContextCompiler
-from app.core.db import Database
-from app.core.execution import ExecutionService
-from app.core.mission_engine import MissionEngine
-from app.core.models import TaskStatus
-from app.core.worktree import WorktreeManager
-from app.services.artifact_store import ArtifactStore
-from app.services.local_review_service import build_local_review_source
+from agent_mission_control.core.context_compiler import ContextCompiler
+from agent_mission_control.core.db import Database
+from agent_mission_control.core.execution import ExecutionService
+from agent_mission_control.core.mission_engine import MissionEngine
+from agent_mission_control.core.models import TaskStatus
+from agent_mission_control.core.worktree import WorktreeManager
+from agent_mission_control.services.artifact_store import ArtifactStore
+from agent_mission_control.services.local_review_service import build_local_review_source
 
 
 class SleepAdapter:
@@ -147,8 +147,8 @@ def test_listing_does_not_repaint_a_task_that_is_still_working(tmp_path, live_st
     The task list refresh used to read that as a stale round and repaint the
     task as waiting_human, which also disabled its abort button in the UI.
     """
-    from app.core.models import Run
-    from app.services.review_result_service import ReviewResultService
+    from agent_mission_control.core.models import Run
+    from agent_mission_control.services.review_result_service import ReviewResultService
 
     db = Database(str(tmp_path / 'db.sqlite'))
     mission = MissionEngine(db)
@@ -163,8 +163,8 @@ def test_listing_does_not_repaint_a_task_that_is_still_working(tmp_path, live_st
 
 
 def test_listing_still_repairs_a_running_task_whose_round_finished(tmp_path):
-    from app.core.models import Run
-    from app.services.review_result_service import ReviewResultService
+    from agent_mission_control.core.models import Run
+    from agent_mission_control.services.review_result_service import ReviewResultService
 
     db = Database(str(tmp_path / 'db.sqlite'))
     mission = MissionEngine(db)
@@ -181,7 +181,7 @@ def test_listing_still_repairs_a_running_task_whose_round_finished(tmp_path):
 def test_abort_during_result_parsing_is_not_lost(git_repo, tmp_path, isolated_config, monkeypatch):
     """Cancellation after the worker reads its state must survive result parsing."""
     import threading
-    from app.services.review_result_service import ReviewResultService
+    from agent_mission_control.services.review_result_service import ReviewResultService
     from test_execution_concurrency import _build, _make_local_task
 
     (git_repo / 'a.txt').write_text('changed\n', encoding='utf-8')
@@ -216,8 +216,8 @@ def test_abort_during_result_parsing_is_not_lost(git_repo, tmp_path, isolated_co
 
 
 def test_cancelled_output_cannot_certify_clear():
-    from app.core.models import Event, Run
-    from app.services.review_result_service import ReviewResultService
+    from agent_mission_control.core.models import Event, Run
+    from agent_mission_control.services.review_result_service import ReviewResultService
 
     run = Run(task_id='task', backend='opencode', status='aborted', started_at=1)
     event = Event(task_id='task', run_id=run.id, kind='agent.text', seq=1, ts=1,
