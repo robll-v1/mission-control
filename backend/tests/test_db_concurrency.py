@@ -142,3 +142,29 @@ def test_close_is_idempotent(tmp_path):
     database = Database(str(tmp_path / 'amc.db'))
     database.close()
     database.close()
+
+
+def test_immediate_transaction_rolls_back_nested_writes_atomically(tmp_path):
+    """Nested save_task/append_event_auto_seq inside immediate_transaction must not commit early."""
+    database = Database(str(tmp_path / 'atomic.db'))
+    try:
+        task = _task(title='will-rollback')
+        with pytest.raises(RuntimeError, match='abort tx'):
+            with database.immediate_transaction():
+                database.save_task(task)
+                database.append_event_auto_seq(
+                    task_id=task.id,
+                    kind='agent.text',
+                    payload={'text': 'rolled back'},
+                )
+                raise RuntimeError('abort tx')
+
+        assert database.get_task(task.id) is None
+        assert database.list_events(task.id) == []
+        assert database.max_event_seq(task.id) == 0
+        # Connection remains unlocked and usable after rollback
+        committed = _task(title='committed')
+        database.save_task(committed)
+        assert database.get_task(committed.id) is not None
+    finally:
+        database.close()

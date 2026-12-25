@@ -31,6 +31,34 @@ TEXT_FILE_SUFFIXES = {
 }
 DOC_DIRS = {'docs', '.github'}
 DOC_BASENAMES = {'readme.md', 'build.md', 'agents.md', 'code_of_conduct.md', 'contributing.md'}
+LOCKFILE_BASENAMES = {
+    'package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml',
+    'bun.lock', 'bun.lockb', 'cargo.lock', 'poetry.lock', 'pipfile.lock',
+    'uv.lock', 'composer.lock', 'gemfile.lock', 'flake.lock', 'podfile.lock',
+    'packages.lock.json', 'go.sum', 'mix.lock', 'pubspec.lock', 'pdm.lock',
+    'gradle.lockfile',
+}
+MINIFIED_SUFFIXES = (
+    '.min.js', '.min.mjs', '.min.cjs', '.min.css',
+    '.bundle.js', '.bundle.css', '.chunk.js',
+    '.js.map', '.css.map', '.d.ts.map', '.map',
+)
+SNAPSHOT_SUFFIXES = ('.snap', '.snap.json')
+GENERATED_SUFFIXES = (
+    '.pb.go', '_pb2.py', '_pb2_grpc.py', '.pb.cc', '.pb.h',
+    '.g.dart', '.freezed.dart', '.generated.ts', '.generated.js',
+    '.generated.go', '.generated.py', '.gen.go', '.gen.ts',
+    '.designer.cs', '.g.cs',
+)
+GENERATED_DIRS = {'vendor', 'dist', 'node_modules'}
+SNAPSHOT_DIRS = {'__snapshots__'}
+DEFAULT_MAX_PATCH_CHARS = 12000
+DEFAULT_MAX_TOTAL_PATCH_CHARS = 60000
+DEFAULT_MAX_NOISE_PATCH_CHARS = 500
+_HEX_SHA_RE = re.compile(r'^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$')
+_GIT_SECTION_RE = re.compile(r'^\s*\[\s*([A-Za-z0-9-]+)(?:\s+"([^"]*)")?\s*\](?:\s*[#;].*)?\s*$')
+_PATCH_HUNK_RE = re.compile(r'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@')
+_TOKEN_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_.-]{1,}')
 SPECIAL_KEYWORD_ALIASES = {
     'usr1': ['sigusr1', 'signal', 'signal.notify'],
     'sigusr1': ['usr1', 'signal', 'signal.notify'],
@@ -123,37 +151,230 @@ class ContextCompiler:
     def __init__(self, artifacts: ArtifactStore):
         self.artifacts = artifacts
 
+    @staticmethod
+    def _parse_int_cfg(
+        cfg: dict[str, Any],
+        key: str,
+        default: int,
+        *,
+        minimum: int = 0,
+    ) -> int:
+        raw = cfg.get(key, default)
+        if raw is None or raw == '':
+            return max(minimum, default)
+        try:
+            return max(minimum, int(raw))
+        except (TypeError, ValueError):
+            return max(minimum, default)
+
+    @classmethod
+    def _resolve_context_settings(cls, context_cfg: dict[str, Any]) -> dict[str, Any]:
+        return {
+            'max_patch_chars': cls._parse_int_cfg(
+                context_cfg, 'max_patch_chars_per_file', DEFAULT_MAX_PATCH_CHARS, minimum=1000,
+            ),
+            'max_total_patch_chars': cls._parse_int_cfg(
+                context_cfg, 'max_total_patch_chars', DEFAULT_MAX_TOTAL_PATCH_CHARS, minimum=500,
+            ),
+            'max_noise_patch_chars': cls._parse_int_cfg(
+                context_cfg, 'max_noise_patch_chars', DEFAULT_MAX_NOISE_PATCH_CHARS, minimum=0,
+            ),
+            'hunk_snippets_enabled': bool(context_cfg.get('hunk_snippets_enabled', True)),
+            'hunk_snippet_file_limit': cls._parse_int_cfg(
+                context_cfg, 'hunk_snippet_file_limit', 3, minimum=0,
+            ),
+            'hunk_snippet_hunks_per_file': cls._parse_int_cfg(
+                context_cfg, 'hunk_snippet_hunks_per_file', 3, minimum=0,
+            ),
+            'hunk_snippet_context_lines': cls._parse_int_cfg(
+                context_cfg, 'hunk_snippet_context_lines', 8, minimum=0,
+            ),
+        }
+
+    @staticmethod
+    def _classify_noise_path(path: str) -> str | None:
+        """Classify lockfiles, minified bundles, snapshots, and generated code."""
+        normalized = path.replace('\\', '/').strip().lstrip('./')
+        if not normalized:
+            return None
+        lowered = normalized.lower()
+        parts = [part for part in lowered.split('/') if part]
+        basename = parts[-1] if parts else lowered
+        parent_parts = set(parts[:-1])
+
+        if basename in LOCKFILE_BASENAMES or basename.endswith('.lock'):
+            return 'lockfile'
+        if basename.endswith(MINIFIED_SUFFIXES):
+            return 'minified'
+        if basename.endswith(SNAPSHOT_SUFFIXES) or bool(parent_parts & SNAPSHOT_DIRS):
+            return 'snapshot'
+        if (
+            basename.endswith(GENERATED_SUFFIXES)
+            or basename.startswith('zz_generated.')
+            or bool(parent_parts & GENERATED_DIRS)
+        ):
+            return 'generated'
+        return None
+
+    @staticmethod
+    def _allocate_fair_budgets(lengths: list[int], total_budget: int) -> list[int]:
+        """Water-filling allocation: small files stay untruncated; large files split remaining budget."""
+        if not lengths:
+            return []
+        if sum(lengths) <= total_budget:
+            return list(lengths)
+        n = len(lengths)
+        allocations = [0] * n
+        remaining_indices = sorted(range(n), key=lambda idx: lengths[idx])
+        remaining_budget = max(0, total_budget)
+        for pos, idx in enumerate(remaining_indices):
+            left = n - pos
+            share = remaining_budget // left if left > 0 else 0
+            if lengths[idx] <= share:
+                allocations[idx] = lengths[idx]
+                remaining_budget -= lengths[idx]
+            else:
+                # Split remaining budget evenly across all larger files, preserving remainder on earlier ones.
+                base_share, extra = divmod(remaining_budget, left)
+                for offset, rem_idx in enumerate(remaining_indices[pos:]):
+                    allocations[rem_idx] = base_share + (1 if offset < extra else 0)
+                break
+        return allocations
+
+    @staticmethod
+    def _summarize_noise_patch(item: dict[str, Any], reason: str) -> str:
+        path = str(item.get('path') or '')
+        additions = int(item.get('additions', 0) or 0)
+        deletions = int(item.get('deletions', 0) or 0)
+        total_chars = int(item.get('total_chars', len(str(item.get('patch') or ''))) or 0)
+        hunks = item.get('hunks') if isinstance(item.get('hunks'), list) else []
+        return (
+            f'[deprioritized {reason} diff: {path} (+{additions} -{deletions}, '
+            f'{total_chars} chars, {len(hunks)} hunks) — summarized to preserve '
+            f'source-code context budget; inspect in worktree if needed]'
+        )
+
+    @classmethod
+    def _apply_patch_budget(
+        cls,
+        file_patches: list[dict[str, Any]],
+        *,
+        max_total_patch_chars: int,
+        max_noise_patch_chars: int,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Prioritize source-code patches over lockfiles/generated/minified noise within total budget."""
+        if not file_patches:
+            return [], {
+                'max_total_patch_chars': max_total_patch_chars,
+                'deprioritized_file_count': 0,
+                'deprioritized_files': [],
+                'saved_patch_chars': 0,
+            }
+
+        primary: list[dict[str, Any]] = []
+        noise: list[tuple[dict[str, Any], str]] = []
+        original_chars = 0
+        for raw_item in file_patches:
+            item = dict(raw_item)
+            patch_text = str(item.get('patch') or '')
+            original_chars += len(patch_text)
+            reason = cls._classify_noise_path(str(item.get('path') or ''))
+            if reason is not None:
+                noise.append((item, reason))
+            else:
+                primary.append(item)
+
+        primary_lengths = [len(str(item.get('patch') or '')) for item in primary]
+        primary_allocs = cls._allocate_fair_budgets(primary_lengths, max_total_patch_chars)
+        primary_used = 0
+        budgeted_primary: list[dict[str, Any]] = []
+        for item, alloc in zip(primary, primary_allocs):
+            patch_text = str(item.get('patch') or '')
+            if len(patch_text) > alloc:
+                effective_limit = max(200, alloc) if alloc > 0 else 200
+                truncated_text = cls._truncate_patch(
+                    patch_text,
+                    limit=effective_limit,
+                    original_total_chars=int(item.get('total_chars', len(patch_text)) or len(patch_text)),
+                    all_hunks=item.get('hunks') if isinstance(item.get('hunks'), list) else None,
+                )
+                if truncated_text != patch_text:
+                    item['patch'] = truncated_text
+                    item['truncated'] = True
+            primary_used += len(str(item.get('patch') or ''))
+            budgeted_primary.append(item)
+
+        remaining_budget = max(0, max_total_patch_chars - primary_used)
+        noise_share = (remaining_budget // len(noise)) if (noise and remaining_budget > 0) else 0
+        noise_cap = min(max_noise_patch_chars, noise_share)
+        budgeted_noise: list[dict[str, Any]] = []
+        deprioritized_files: list[str] = []
+        for item, reason in noise:
+            path = str(item.get('path') or '')
+            deprioritized_files.append(path)
+            item['deprioritized'] = True
+            item['noise_reason'] = reason
+            patch_text = str(item.get('patch') or '')
+            if patch_text and (len(patch_text) > noise_cap or noise_cap <= 0):
+                item['patch'] = cls._summarize_noise_patch(item, reason)
+                item['truncated'] = True
+            budgeted_noise.append(item)
+
+        ordered = budgeted_primary + budgeted_noise
+        final_chars = sum(len(str(item.get('patch') or '')) for item in ordered)
+        return ordered, {
+            'max_total_patch_chars': max_total_patch_chars,
+            'deprioritized_file_count': len(deprioritized_files),
+            'deprioritized_files': deprioritized_files,
+            'saved_patch_chars': max(0, original_chars - final_chars),
+        }
+
     def compile_task(self, task: Task, *, worktree_path: str | None = None) -> CompiledContext:
         repo_root = Path(task.repo_path)
         target_root = Path(worktree_path or task.repo_path)
         repo_cfg = load_repo_config(task.repo_path)
         context_cfg = repo_cfg.get('context', {}) if isinstance(repo_cfg, dict) else {}
-        try:
-            max_patch_chars = max(1000, int(context_cfg.get('max_patch_chars_per_file', 12000) or 12000))
-        except (TypeError, ValueError):
-            max_patch_chars = 12000
+        settings = self._resolve_context_settings(context_cfg)
+
         keywords = self._keywords(task.title, task.description, task.review_paths)
-        review_context = self._review_context(task, max_patch_chars=max_patch_chars)
+        review_context = self._review_context(task, max_patch_chars=settings['max_patch_chars'])
+        budgeted_patches, patch_budget_stats = self._apply_patch_budget(
+            review_context.get('file_patches', []),
+            max_total_patch_chars=settings['max_total_patch_chars'],
+            max_noise_patch_chars=settings['max_noise_patch_chars'],
+        )
+        review_context['file_patches'] = budgeted_patches
+
         budget = self._context_budget(
             context_cfg=context_cfg,
             review_paths=task.review_paths,
-            file_patches=review_context.get('file_patches', []),
+            file_patches=budgeted_patches,
         )
+        budget.update(patch_budget_stats)
+
         display_keywords = keywords[:budget['keywords_limit']]
         snippets: list[dict[str, Any]] = []
-        if context_cfg.get('hunk_snippets_enabled', True):
+        if settings['hunk_snippets_enabled']:
             snippets = self._collect_hunk_snippets(
                 repo_root=target_root,
-                file_patches=review_context.get('file_patches', []),
-                file_limit=max(0, int(context_cfg.get('hunk_snippet_file_limit', 3) or 3)),
-                hunks_per_file=max(0, int(context_cfg.get('hunk_snippet_hunks_per_file', 3) or 3)),
-                context_lines=max(0, int(context_cfg.get('hunk_snippet_context_lines', 8) or 8)),
+                file_patches=budgeted_patches,
+                file_limit=settings['hunk_snippet_file_limit'],
+                hunks_per_file=settings['hunk_snippet_hunks_per_file'],
+                context_lines=settings['hunk_snippet_context_lines'],
             )
-        candidate_files = self._candidate_files(target_root, keywords, task.review_paths, budget['candidate_files_limit'])
-        if snippets:
-            snippet_paths = {item.get('path') for item in snippets if item.get('path')}
-            candidate_files = [item for item in candidate_files if item.get('path') not in snippet_paths][:2]
+        snippet_paths = {item.get('path') for item in snippets if item.get('path')}
+        candidate_limit = (
+            min(budget['candidate_files_limit'], 2) if snippet_paths else budget['candidate_files_limit']
+        )
+        candidate_files = self._candidate_files(
+            target_root,
+            keywords,
+            task.review_paths,
+            candidate_limit,
+            exclude_paths=snippet_paths,
+        )
 
+        git_meta = self._collect_repo_metadata(task.repo_path, budget['recent_commit_limit'])
         payload: dict[str, Any] = {
             'task': {
                 'id': task.id,
@@ -173,7 +394,7 @@ class ContextCompiler:
                 'head_sha': task.pr_head_sha,
                 'changed_files': task.review_paths,
                 'uncovered_submodules': list(task.uncovered_submodules),
-                'file_patches': review_context.get('file_patches', []),
+                'file_patches': budgeted_patches,
                 'review_count': review_context.get('review_count', 0),
                 'comment_count': review_context.get('comment_count', 0),
                 'files_truncated': review_context.get('files_truncated', False),
@@ -187,9 +408,9 @@ class ContextCompiler:
                     if budget['include_top_level_entries']
                     else []
                 ),
-                'git_branch': self._git_one_line(task.repo_path, ['rev-parse', '--abbrev-ref', 'HEAD']),
-                'remote_url': self._git_one_line(task.repo_path, ['config', '--get', 'remote.origin.url']),
-                'recent_commits': self._recent_commits(task.repo_path, budget['recent_commit_limit']),
+                'git_branch': git_meta['git_branch'],
+                'remote_url': git_meta['remote_url'],
+                'recent_commits': git_meta['recent_commits'],
             },
             'keywords': display_keywords,
             'candidate_files': candidate_files,
@@ -477,11 +698,21 @@ class ContextCompiler:
         return budget
 
     @staticmethod
+    def _decode_git_header_path(value: str, prefix: str) -> str | None:
+        # Git uses C-quoted paths for tabs, quotes and backslashes, and
+        # octal UTF-8 bytes when core.quotePath is enabled. Decode bytes
+        # before interpreting UTF-8; JSON escapes do not support octal.
+        value = value.split('\t', 1)[0]
+        if value.startswith('"') and value.endswith('"'):
+            value = codecs.escape_decode(value[1:-1].encode('utf-8'))[0].decode('utf-8', errors='replace')
+        return value[len(prefix):] if value.startswith(prefix) else None
+
+    @staticmethod
     def _parse_unified_diff(
         diff_text: str,
         review_paths: list[str],
         *,
-        max_patch_chars: int = 12000,
+        max_patch_chars: int = DEFAULT_MAX_PATCH_CHARS,
     ) -> list[dict[str, Any]]:
         patches: list[dict[str, Any]] = []
         # Git diffs always emit POSIX-style paths even on Windows; normalize the
@@ -504,7 +735,7 @@ class ContextCompiler:
                     'status': current_status,
                     'additions': additions,
                     'deletions': deletions,
-                    'patch': ContextCompiler._truncate_patch(raw_patch, limit=max_patch_chars),
+                    'patch': ContextCompiler._truncate_patch(raw_patch, limit=max_patch_chars, all_hunks=raw_hunks),
                     'truncated': len(raw_patch) > max_patch_chars,
                     'total_chars': len(raw_patch),
                     'hunks': raw_hunks,
@@ -515,15 +746,6 @@ class ContextCompiler:
             old_path = None
             additions = 0
             deletions = 0
-
-        def header_path(value: str, prefix: str) -> str | None:
-            # Git uses C-quoted paths for tabs, quotes and backslashes, and
-            # octal UTF-8 bytes when core.quotePath is enabled. Decode bytes
-            # before interpreting UTF-8; JSON escapes do not support octal.
-            value = value.split('\t', 1)[0]
-            if value.startswith('"') and value.endswith('"'):
-                value = codecs.escape_decode(value[1:-1].encode('utf-8'))[0].decode('utf-8', errors='replace')
-            return value[len(prefix):] if value.startswith(prefix) else None
 
         in_hunk = False
         for line in diff_text.split('\n'):
@@ -537,13 +759,13 @@ class ContextCompiler:
             # starts with "++ b/" is still hunk content, not a new header.
             if not in_hunk:
                 if line.startswith('--- '):
-                    old_path = header_path(line[4:], 'a/')
+                    old_path = ContextCompiler._decode_git_header_path(line[4:], 'a/')
                 elif line.startswith('+++ '):
                     if line[4:] == '/dev/null':
                         current_path = old_path
                         current_status = 'deleted'
                     else:
-                        current_path = header_path(line[4:], 'b/')
+                        current_path = ContextCompiler._decode_git_header_path(line[4:], 'b/')
             if current_path is not None:
                 current_lines.append(line)
                 if in_hunk and line.startswith('+'):
@@ -571,6 +793,9 @@ class ContextCompiler:
                 break
             rel_path = str(item.get('path') or '').strip()
             if not rel_path:
+                continue
+            # Never let lockfiles / minified / generated files steal hunk snippet slots from source code.
+            if item.get('deprioritized') or ContextCompiler._classify_noise_path(rel_path) is not None:
                 continue
             file_path = repo_root / rel_path
             if not file_path.exists() or not file_path.is_file():
@@ -619,7 +844,7 @@ class ContextCompiler:
     def _parse_patch_hunks(patch: str) -> list[dict[str, int]]:
         hunks: list[dict[str, int]] = []
         for line in patch.splitlines():
-            match = re.match(r'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@', line)
+            match = _PATCH_HUNK_RE.match(line)
             if not match:
                 continue
             hunks.append({
@@ -629,22 +854,29 @@ class ContextCompiler:
         return hunks
 
     @staticmethod
-    def _truncate_patch(patch: str, limit: int = 12000) -> str:
+    def _truncate_patch(
+        patch: str,
+        limit: int = DEFAULT_MAX_PATCH_CHARS,
+        *,
+        original_total_chars: int | None = None,
+        all_hunks: list[dict[str, int]] | None = None,
+    ) -> str:
         if len(patch) <= limit:
             return patch
         cut = patch.rfind('\n', 0, limit)
         head = patch[:cut].rstrip() if cut > 0 else patch[:limit].rstrip()
-        all_hunks = ContextCompiler._parse_patch_hunks(patch)
+        full_hunks = all_hunks if all_hunks is not None else ContextCompiler._parse_patch_hunks(patch)
         kept_hunks = ContextCompiler._parse_patch_hunks(head)
-        omitted_hunks = all_hunks[len(kept_hunks):]
+        omitted_hunks = full_hunks[len(kept_hunks):]
         hunk_note = ''
         if omitted_hunks:
             lines_list = ', '.join(f'+{h["new_start"]}' for h in omitted_hunks[:10])
             more = f' (+{len(omitted_hunks) - 10} more)' if len(omitted_hunks) > 10 else ''
             hunk_note = f'; omitted hunks at lines: {lines_list}{more}'
+        total_chars = original_total_chars if original_total_chars is not None else len(patch)
         return (
             head
-            + f'\n... [truncated: showing {len(head)} of {len(patch)} chars{hunk_note} — inspect full file in worktree]'
+            + f'\n... [truncated: showing {len(head)} of {total_chars} chars{hunk_note} — inspect full file in worktree]'
         )
 
     @staticmethod
@@ -662,6 +894,131 @@ class ContextCompiler:
         return entries
 
     @staticmethod
+    def _probe_git_dirs(repo_path: str) -> tuple[str, Path | None, Path | None]:
+        """Locate ``(git_dir, common_dir)`` directly without spawning git.
+
+        Returns ``('ok', git_dir, common_dir)`` for standard repositories and
+        worktrees, ``('none', None, None)`` when no git repository exists, or
+        ``('fallback', None, None)`` when exotic git configuration requires git CLI.
+        """
+        if os.environ.get('GIT_DIR') or os.environ.get('GIT_WORK_TREE') or os.environ.get('GIT_CONFIG_GLOBAL'):
+            return 'fallback', None, None
+        root = Path(repo_path)
+        if not root.exists():
+            return 'none', None, None
+        try:
+            current = root.resolve()
+        except OSError:
+            return 'fallback', None, None
+
+        for candidate in (current, *current.parents):
+            dot_git = candidate / '.git'
+            if not dot_git.exists():
+                continue
+            if dot_git.is_dir():
+                if (dot_git / 'reftable').exists():
+                    return 'fallback', None, None
+                return 'ok', dot_git, dot_git
+            if dot_git.is_file():
+                try:
+                    raw = dot_git.read_text(encoding='utf-8', errors='replace').strip()
+                except OSError:
+                    return 'fallback', None, None
+                if not raw.startswith('gitdir:'):
+                    return 'fallback', None, None
+                target = raw[len('gitdir:'):].strip()
+                git_dir = (candidate / target).resolve()
+                if not git_dir.is_dir() or (git_dir / 'reftable').exists() or (git_dir / 'config.worktree').is_file():
+                    return 'fallback', None, None
+                common_dir = git_dir
+                commondir_file = git_dir / 'commondir'
+                if commondir_file.is_file():
+                    try:
+                        rel_common = commondir_file.read_text(encoding='utf-8', errors='replace').strip()
+                        if rel_common:
+                            common_dir = (git_dir / rel_common).resolve()
+                    except OSError:
+                        return 'fallback', None, None
+                return 'ok', git_dir, common_dir
+            return 'fallback', None, None
+        return 'none', None, None
+
+    @staticmethod
+    def _read_git_branch(git_dir: Path) -> str | None:
+        head_file = git_dir / 'HEAD'
+        try:
+            content = head_file.read_text(encoding='utf-8', errors='replace').strip()
+        except OSError:
+            return None
+        if content.startswith('ref: refs/heads/'):
+            branch = content[len('ref: refs/heads/'):].strip()
+            if branch and not branch.startswith('.invalid'):
+                return branch
+            return None
+        if _HEX_SHA_RE.fullmatch(content):
+            return 'HEAD'
+        return None
+
+    @staticmethod
+    def _read_git_origin_url(common_dir: Path) -> str | None:
+        config_file = common_dir / 'config'
+        if not config_file.is_file():
+            return ''
+        try:
+            text = config_file.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            return None
+        in_origin = False
+        url_value = ''
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped[0] in '#;':
+                continue
+            if stripped.startswith('[') and 'include' in stripped.lower():
+                return None
+            section_match = _GIT_SECTION_RE.match(stripped)
+            if section_match is not None:
+                sec_name = section_match.group(1).lower()
+                sub_name = section_match.group(2)
+                if sec_name in {'include', 'includeif'}:
+                    return None
+                in_origin = sec_name == 'remote' and sub_name == 'origin'
+                continue
+            if not in_origin or '=' not in stripped:
+                continue
+            key, val = stripped.split('=', 1)
+            if key.strip().lower() != 'url':
+                continue
+            cleaned = val.strip()
+            if any(ch in cleaned for ch in ('"', '\\', '#', ';')):
+                return None
+            url_value = cleaned
+        return url_value
+
+    def _collect_repo_metadata(self, repo_path: str, recent_commit_limit: int) -> dict[str, Any]:
+        """Collect branch, origin URL, and recent commits with minimal git subprocess spawns."""
+        status, git_dir, common_dir = self._probe_git_dirs(repo_path)
+        if status == 'none':
+            return {'git_branch': '', 'remote_url': '', 'recent_commits': []}
+
+        git_branch: str | None = None
+        remote_url: str | None = None
+        if status == 'ok' and git_dir is not None and common_dir is not None:
+            git_branch = self._read_git_branch(git_dir)
+            remote_url = self._read_git_origin_url(common_dir)
+
+        if git_branch is None:
+            git_branch = self._git_one_line(repo_path, ['rev-parse', '--abbrev-ref', 'HEAD'])
+        if remote_url is None:
+            remote_url = self._git_one_line(repo_path, ['config', '--get', 'remote.origin.url'])
+        recent_commits = self._recent_commits(repo_path, recent_commit_limit)
+        return {
+            'git_branch': git_branch,
+            'remote_url': remote_url,
+            'recent_commits': recent_commits,
+        }
+
+    @staticmethod
     def _recent_commits(repo_path: str, limit: int) -> list[str]:
         if limit <= 0:
             return []
@@ -677,26 +1034,27 @@ class ContextCompiler:
             return ''
         return result.stdout.strip()
 
-    @staticmethod
-    def _iter_repo_files(root: Path) -> list[Path]:
-        try:
-            result = run_git(root, ['ls-files'], timeout=30)
-            if result.returncode == 0:
-                files = []
-                for line in result.stdout.splitlines():
-                    if not line.strip():
-                        continue
-                    rel = Path(line.strip())
-                    if any(part in SKIP_DIRS for part in rel.parts):
-                        continue
-                    full = root / rel
-                    if full.is_file():
-                        files.append(full)
-                return files
-        except Exception:
-            pass
+    @classmethod
+    def _iter_repo_files(cls, root: Path) -> list[Path]:
+        if cls._probe_git_dirs(str(root))[0] != 'none':
+            try:
+                result = run_git(root, ['ls-files'], timeout=30)
+                if result.returncode == 0:
+                    files = []
+                    for line in result.stdout.splitlines():
+                        if not line.strip():
+                            continue
+                        rel = Path(line.strip())
+                        if any(part in SKIP_DIRS for part in rel.parts):
+                            continue
+                        full = root / rel
+                        if full.is_file():
+                            files.append(full)
+                    return files
+            except Exception:
+                pass
 
-        files: list[Path] = []
+        files = []
         seen = 0
         for current_root, dirs, names in os.walk(root):
             dirs[:] = [name for name in dirs if name not in SKIP_DIRS]
@@ -711,51 +1069,87 @@ class ContextCompiler:
                 break
         return files
 
-    def _candidate_files(self, root: Path, keywords: list[str], review_paths: list[str], limit: int) -> list[dict[str, Any]]:
-        if not root.exists():
+    def _candidate_files(
+        self,
+        root: Path,
+        keywords: list[str],
+        review_paths: list[str],
+        limit: int,
+        *,
+        exclude_paths: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        if limit <= 0 or not root.exists():
             return []
+        excluded = exclude_paths or set()
         preferred_paths = {path.strip().lstrip('./') for path in review_paths if path.strip()}
-        preferred: list[dict[str, Any]] = []
-        seen_paths: set[str] = set()
+        primary_preferred: list[dict[str, Any]] = []
+        noise_preferred: list[dict[str, Any]] = []
+        seen_paths: set[str] = set(excluded)
         for rel_path in review_paths:
             normalized = rel_path.strip().lstrip('./')
             if not normalized or normalized in seen_paths:
                 continue
             full_path = root / normalized
             if full_path.is_file():
-                preferred.append({
+                entry = {
                     'path': normalized,
                     'score': 100,
                     'path_score': 100,
                     'structure_score': 0,
                     'content_score': 0,
-                })
+                }
+                if self._classify_noise_path(normalized) is not None:
+                    entry['score'] = 10
+                    entry['path_score'] = 10
+                    noise_preferred.append(entry)
+                else:
+                    primary_preferred.append(entry)
                 seen_paths.add(normalized)
+
+        preferred = primary_preferred + noise_preferred
+        # Fast path: primary review_paths already fill the candidate budget (no git ls-files or repo scan needed).
+        if len(primary_preferred) >= limit:
+            return primary_preferred[:limit]
+
         scored: list[tuple[int, str, dict[str, int]]] = []
-        for full_path in self._iter_repo_files(root):
-            rel_path = os.path.relpath(full_path, root)
-            if rel_path in seen_paths:
-                continue
-            if self._is_documentation_or_config(rel_path) and rel_path not in preferred_paths:
-                continue
-            path_score = self._score_path(rel_path, keywords)
-            structure_score = self._score_structure(rel_path, keywords)
-            content_score = self._score_content(full_path, keywords)
-            total = path_score + structure_score + content_score
-            if total > 0:
-                scored.append((total, rel_path, {
-                    'path': path_score,
-                    'structure': structure_score,
-                    'content': content_score,
-                }))
-        scored.sort(key=lambda item: (-item[0], item[1]))
+        if keywords:
+            keyword_set = set(keywords)
+            content_keywords = keywords[:18]
+            for full_path in self._iter_repo_files(root):
+                rel_path = os.path.relpath(full_path, root)
+                if rel_path in seen_paths:
+                    continue
+                if self._classify_noise_path(rel_path) is not None:
+                    continue
+                if self._is_documentation_or_config(rel_path) and rel_path not in preferred_paths:
+                    continue
+                path_score = self._score_path(rel_path, keywords)
+                structure_score = self._score_structure(rel_path, keywords, keyword_set=keyword_set)
+                content_score = self._score_content(
+                    full_path, content_keywords, keyword_set=keyword_set,
+                )
+                total = path_score + structure_score + content_score
+                if total > 0:
+                    scored.append((total, rel_path, {
+                        'path': path_score,
+                        'structure': structure_score,
+                        'content': content_score,
+                    }))
+            scored.sort(key=lambda item: (-item[0], item[1]))
+
         if not scored:
             fallback = []
             for candidate in ('README.md', 'package.json', 'pyproject.toml', 'Cargo.toml', 'go.mod'):
-                if (root / candidate).exists() and (candidate in preferred_paths or not self._is_documentation_or_config(candidate)):
+                if (
+                    candidate not in seen_paths
+                    and (root / candidate).exists()
+                    and (candidate in preferred_paths or not self._is_documentation_or_config(candidate))
+                ):
                     fallback.append({'path': candidate, 'score': 1})
             return (preferred + fallback)[:limit]
-        combined = preferred + [
+
+        extra_slots = max(0, limit - len(primary_preferred))
+        top_scored = [
             {
                 'path': path,
                 'score': score,
@@ -763,46 +1157,45 @@ class ContextCompiler:
                 'structure_score': breakdown['structure'],
                 'content_score': breakdown['content'],
             }
-            for score, path, breakdown in scored[:limit]
+            for score, path, breakdown in scored[:extra_slots]
         ]
-        return combined[:limit]
+        return (primary_preferred + top_scored + noise_preferred)[:limit]
 
     def _keywords(self, title: str, description: str, review_paths: list[str]) -> list[str]:
         raw_text = f'{title}\n{description}'
         cleaned = self._clean_issue_template(raw_text)
-        raw_tokens = re.findall(r'[A-Za-z_][A-Za-z0-9_.-]{1,}', cleaned.lower())
         tokens: list[str] = []
-        for token in raw_tokens:
-            normalized = token.strip('._-')
-            if len(normalized) < 2:
-                continue
-            if normalized in STOPWORDS:
-                continue
-            if normalized not in tokens:
+        seen: set[str] = set()
+
+        def add_tokens(text: str) -> None:
+            for token in _TOKEN_RE.findall(text.lower()):
+                normalized = token.strip('._-')
+                if len(normalized) < 2 or normalized in STOPWORDS or normalized in seen:
+                    continue
+                seen.add(normalized)
                 tokens.append(normalized)
 
+        add_tokens(cleaned)
         for rel_path in review_paths:
-            for token in re.findall(r'[A-Za-z_][A-Za-z0-9_.-]{1,}', rel_path.lower()):
-                normalized = token.strip('._-')
-                if len(normalized) < 2:
-                    continue
-                if normalized in STOPWORDS:
-                    continue
-                if normalized not in tokens:
-                    tokens.append(normalized)
+            add_tokens(rel_path)
 
+        lowered_raw = raw_text.lower()
         for phrase, hints in PHRASE_HINTS.items():
-            if phrase in raw_text.lower() or phrase in raw_text:
+            if phrase in lowered_raw or phrase in raw_text:
                 for hint in hints:
-                    if hint not in tokens:
+                    if hint not in seen:
+                        seen.add(hint)
                         tokens.append(hint)
 
         expanded: list[str] = []
+        expanded_seen: set[str] = set()
         for token in tokens:
-            if token not in expanded:
+            if token not in expanded_seen:
+                expanded_seen.add(token)
                 expanded.append(token)
-            for alias in SPECIAL_KEYWORD_ALIASES.get(token, []):
-                if alias not in expanded:
+            for alias in SPECIAL_KEYWORD_ALIASES.get(token, ()):
+                if alias not in expanded_seen:
+                    expanded_seen.add(alias)
                     expanded.append(alias)
 
         return expanded[:30]
@@ -836,48 +1229,63 @@ class ContextCompiler:
         return score
 
     @staticmethod
-    def _score_structure(path: str, keywords: list[str]) -> int:
+    def _score_structure(
+        path: str,
+        keywords: list[str],
+        *,
+        keyword_set: set[str] | None = None,
+    ) -> int:
+        keys = keyword_set if keyword_set is not None else set(keywords)
         lowered = path.lower()
         basename = lowered.rsplit('/', 1)[-1]
         score = 0
-        if lowered.startswith('cmd/') and any(key in keywords for key in ('service', 'mo-service', 'signal', 'sigusr1', 'usr1')):
+        has_service_kw = bool(keys & {'service', 'mo-service', 'signal', 'sigusr1', 'usr1'})
+        has_log_kw = bool(keys & {'log', 'logger', 'logutil', 'rotate', 'rotator', 'lumberjack'})
+        if lowered.startswith('cmd/') and has_service_kw:
             score += 6
-        if lowered.startswith('pkg/logutil/') and any(key in keywords for key in ('log', 'logger', 'logutil', 'rotate', 'rotator', 'lumberjack')):
+        if lowered.startswith('pkg/logutil/') and has_log_kw:
             score += 8
-        if basename == 'main.go' and any(key in keywords for key in ('service', 'mo-service', 'signal', 'usr1', 'sigusr1')):
+        if basename == 'main.go' and has_service_kw:
             score += 8
-        if basename == 'internal.go' and any(key in keywords for key in ('log', 'logutil', 'rotate', 'rotator', 'lumberjack')):
+        if basename == 'internal.go' and has_log_kw:
             score += 7
-        if basename.endswith('_test.go') and any(key in keywords for key in ('log', 'logutil', 'rotate', 'signal', 'usr1', 'sigusr1')):
+        if basename.endswith('_test.go') and bool(keys & {'log', 'logutil', 'rotate', 'signal', 'usr1', 'sigusr1'}):
             score += 4
         return score
 
     @staticmethod
-    def _score_content(path: Path, keywords: list[str]) -> int:
+    def _score_content(
+        path: Path,
+        keywords: list[str],
+        *,
+        keyword_set: set[str] | None = None,
+    ) -> int:
         if path.suffix.lower() not in TEXT_FILE_SUFFIXES and path.name not in {'Makefile', 'Dockerfile'}:
             return 0
         try:
             if path.stat().st_size > 256 * 1024:
                 return 0
-            content = path.read_text(encoding='utf-8', errors='replace')[:65536].lower()
+            with path.open('rb') as handle:
+                raw_chunk = handle.read(65536)
+            content = raw_chunk.decode('utf-8', errors='replace').lower()
         except Exception:
             return 0
+        keys = keyword_set if keyword_set is not None else set(keywords)
         score = 0
         for keyword in keywords[:18]:
             if keyword in content:
                 score += min(content.count(keyword), 3) * 2
-        if any(key in keywords for key in ('signal', 'usr1', 'sigusr1')) and 'signal.notify' in content:
+        if bool(keys & {'signal', 'usr1', 'sigusr1'}) and 'signal.notify' in content:
             score += 10
-        if any(key in keywords for key in ('log', 'rotate', 'rotator', 'lumberjack')) and 'lumberjack' in content:
+        if bool(keys & {'log', 'rotate', 'rotator', 'lumberjack'}) and 'lumberjack' in content:
             score += 12
-        if any(key in keywords for key in ('rotate', 'rotator')) and '.rotate(' in content:
+        if bool(keys & {'rotate', 'rotator'}) and '.rotate(' in content:
             score += 8
         return score
 
     @staticmethod
     def _is_documentation_or_config(path: str) -> bool:
         rel = Path(path)
-        lowered = rel.as_posix().lower()
         if any(part.lower() in DOC_DIRS for part in rel.parts):
             return True
         basename = rel.name.lower()
@@ -888,14 +1296,7 @@ class ContextCompiler:
         return False
 
     @staticmethod
-    def _render_markdown(payload: dict[str, Any]) -> str:
-        task = payload['task']
-        review = payload['review']
-        repo = payload['repo']
-        candidates = payload['candidate_files']
-        snippets = payload.get('related_snippets', [])
-        artifacts = payload.get('artifacts', [])
-        keywords = payload.get('keywords', [])
+    def _render_target_section(task: dict[str, Any], review: dict[str, Any]) -> list[str]:
         lines = [
             '# Compiled PR Review Context',
             '',
@@ -934,15 +1335,13 @@ class ContextCompiler:
         ])
         review_focus = str(task.get('review_focus') or '').strip()
         if review_focus:
-            lines.extend([
-                '## Review Focus',
-                review_focus,
-                '',
-            ])
-        lines.extend([
-            '## Review Brief',
-            task['description'] or '(empty)',
-            '',
+            lines.extend(['## Review Focus', review_focus, ''])
+        lines.extend(['## Review Brief', task['description'] or '(empty)', ''])
+        return lines
+
+    @staticmethod
+    def _render_review_section(review: dict[str, Any]) -> list[str]:
+        lines = [
             '## Pull Request',
             f'- Base Ref: {review.get("base_ref") or "(unknown)"}',
             f'- Head Ref: {review.get("head_ref") or "(unknown)"}',
@@ -951,7 +1350,7 @@ class ContextCompiler:
             f'- Existing Comments: {review.get("comment_count", 0)}',
             '',
             '### Changed Files',
-        ])
+        ]
         changed_files = review.get('changed_files', []) or []
         if changed_files:
             lines.extend(f'- {item}' for item in changed_files)
@@ -961,8 +1360,9 @@ class ContextCompiler:
         if file_patches:
             lines.extend(['', '### Changed File Patches'])
             for item in file_patches:
+                noise_tag = f" [deprioritized: {item['noise_reason']}]" if item.get('deprioritized') and item.get('noise_reason') else ''
                 lines.append(
-                    f"- {item['path']} [{item.get('status') or 'modified'}] (+{item.get('additions', 0)} -{item.get('deletions', 0)})"
+                    f"- {item['path']} [{item.get('status') or 'modified'}] (+{item.get('additions', 0)} -{item.get('deletions', 0)}){noise_tag}"
                 )
                 patch = item.get('patch') or ''
                 if patch:
@@ -971,14 +1371,23 @@ class ContextCompiler:
                     lines.append('```')
                 else:
                     lines.append('- (patch unavailable)')
-        lines.extend([
+        return lines
+
+    @staticmethod
+    def _render_repo_section(payload: dict[str, Any]) -> list[str]:
+        repo = payload['repo']
+        candidates = payload['candidate_files']
+        snippets = payload.get('related_snippets', [])
+        artifacts = payload.get('artifacts', [])
+        keywords = payload.get('keywords', [])
+        lines = [
             '',
             '## Repo Snapshot',
             f'- Repo Path: {repo.get("path") or ""}',
             f'- Worktree Path: {repo.get("worktree_path") or "(not created yet)"}',
             f'- Current Branch: {repo.get("git_branch") or "(unknown)"}',
             f'- Remote URL: {repo.get("remote_url") or "(unknown)"}',
-        ])
+        ]
         entries = repo.get('top_level_entries', []) or []
         if entries:
             lines.extend(['', '### Top-Level Entries'])
@@ -1016,4 +1425,13 @@ class ContextCompiler:
             '- Do NOT start services, run builds/tests, or cross-compile.',
             '- If runtime evidence is needed, surface it as an unconfirmed risk.',
         ])
+        return lines
+
+    @classmethod
+    def _render_markdown(cls, payload: dict[str, Any]) -> str:
+        lines = [
+            *cls._render_target_section(payload['task'], payload['review']),
+            *cls._render_review_section(payload['review']),
+            *cls._render_repo_section(payload),
+        ]
         return '\n'.join(lines).strip() + '\n'

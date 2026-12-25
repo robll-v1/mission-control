@@ -123,10 +123,77 @@ class Database:
             check_same_thread=False,
         )
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute('PRAGMA busy_timeout = 30000')
         self._lock = threading.RLock()
+        self._sp_counter = 0
+        self._has_json1 = False
         self.last_backup_path: Path | None = None
-        self._init_schema()
+        try:
+            self._configure_connection_locked()
+            self._init_schema()
+        except BaseException:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            raise
+
+    def _configure_connection_locked(self) -> None:
+        """Apply safe SQLite performance and integrity pragmas for this connection."""
+        self.conn.execute('PRAGMA busy_timeout = 30000')
+        self.conn.execute('PRAGMA foreign_keys = ON')
+        self.conn.execute('PRAGMA temp_store = MEMORY')
+        self.conn.execute('PRAGMA cache_size = -16384')
+        try:
+            row = self.conn.execute("SELECT json_set('{}', '$.a', 1)").fetchone()
+            self._has_json1 = row is not None and row[0] == '{"a":1}'
+        except sqlite3.Error:
+            self._has_json1 = False
+
+    def _enable_wal_locked(self) -> None:
+        """Switch on-disk databases to WAL + NORMAL synchronous mode safely."""
+        if self._is_memory:
+            return
+        try:
+            mode_row = self.conn.execute('PRAGMA journal_mode = WAL').fetchone()
+            if mode_row is not None and str(mode_row[0]).lower() == 'wal':
+                self.conn.execute('PRAGMA synchronous = NORMAL')
+        except sqlite3.OperationalError:
+            # Read-only or network filesystems that reject WAL keep SQLite defaults.
+            pass
+
+    @contextmanager
+    def _write_tx(self, *, immediate: bool = False):
+        """Run a write unit atomically without prematurely committing outer transactions.
+
+        Uses a unique SAVEPOINT when called inside an active outer transaction
+        (e.g. ``immediate_transaction()``), and rolls back cleanly on any
+        ``BaseException`` so locks and transactions are never leaked.
+        """
+        with self._lock:
+            nested = self.conn.in_transaction
+            sp_name: str | None = None
+            if nested:
+                self._sp_counter += 1
+                sp_name = f'amc_sp_{self._sp_counter}'
+                self.conn.execute(f'SAVEPOINT {sp_name}')
+            elif immediate:
+                self.conn.execute('BEGIN IMMEDIATE')
+            try:
+                yield
+                if sp_name is not None:
+                    self.conn.execute(f'RELEASE SAVEPOINT {sp_name}')
+                else:
+                    self.conn.commit()
+            except BaseException:
+                try:
+                    if sp_name is not None:
+                        self.conn.execute(f'ROLLBACK TO SAVEPOINT {sp_name}')
+                        self.conn.execute(f'RELEASE SAVEPOINT {sp_name}')
+                    elif self.conn.in_transaction:
+                        self.conn.rollback()
+                except Exception:
+                    pass
+                raise
 
     def close(self) -> None:
         """Close the underlying connection. Safe to call more than once."""
@@ -214,18 +281,25 @@ class Database:
         if existing_tables and current_version < SCHEMA_VERSION:
             self._backup_before_migration_locked(current_version)
 
+        # Enable WAL after any pre-migration backup so the snapshot captures
+        # untouched prior state and subsequent schema/index setup runs in WAL.
+        self._enable_wal_locked()
+
         try:
             self._apply_schema_locked(current_version)
-        except Exception:
+        except BaseException:
             try:
-                self.conn.rollback()
+                if self.conn.in_transaction:
+                    self.conn.rollback()
             except Exception:
                 pass
             raise
 
     def _apply_schema_locked(self, current_version: int) -> None:
         # Base tables (v1) + first-class findings table (v2) are idempotent.
-        self.conn.execute('BEGIN')
+        # Use BEGIN IMMEDIATE so concurrent startup across processes honors busy_timeout
+        # instead of failing with SQLITE_BUSY on a deferred read->write upgrade.
+        self.conn.execute('BEGIN IMMEDIATE')
         self.conn.execute(
             '''
             CREATE TABLE IF NOT EXISTS tasks (
@@ -242,6 +316,9 @@ class Database:
               data TEXT NOT NULL
             )
             '''
+        )
+        self.conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_runs_task_id ON runs(task_id)'
         )
         self.conn.execute(
             '''
@@ -262,6 +339,9 @@ class Database:
               data TEXT NOT NULL
             )
             '''
+        )
+        self.conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_check_runs_task_id ON check_runs(task_id)'
         )
         self.conn.execute(
             '''
@@ -295,6 +375,15 @@ class Database:
             'CREATE INDEX IF NOT EXISTS idx_findings_task_id ON findings(task_id)'
         )
         self.conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_findings_task_created ON findings(task_id, created_at, id)'
+        )
+        self.conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_findings_task_status_severity ON findings(task_id, status, severity)'
+        )
+        self.conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_findings_task_last_round ON findings(task_id, last_round)'
+        )
+        self.conn.execute(
             '''
             CREATE TABLE IF NOT EXISTS finding_sync_state (
               task_id TEXT PRIMARY KEY,
@@ -304,6 +393,9 @@ class Database:
         )
         self.conn.execute(
             'CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq)'
+        )
+        self.conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_events_task_run_seq ON events(task_id, run_id, seq)'
         )
         self.conn.execute(
             '''
@@ -341,6 +433,24 @@ class Database:
         )
         self.conn.execute(
             '''
+            CREATE INDEX IF NOT EXISTS idx_finding_attestations_task_created
+              ON finding_attestations(task_id, created_at, id)
+            '''
+        )
+        self.conn.execute(
+            '''
+            CREATE INDEX IF NOT EXISTS idx_finding_attestations_task_finding_created
+              ON finding_attestations(task_id, finding_id, created_at, id)
+            '''
+        )
+        self.conn.execute(
+            '''
+            CREATE INDEX IF NOT EXISTS idx_finding_attestations_task_kind_stance
+              ON finding_attestations(task_id, kind, stance)
+            '''
+        )
+        self.conn.execute(
+            '''
             CREATE TABLE IF NOT EXISTS task_leases (
               task_id TEXT PRIMARY KEY,
               owner_id TEXT NOT NULL,
@@ -351,17 +461,19 @@ class Database:
             )
             '''
         )
+        self.conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_task_leases_updated_at ON task_leases(updated_at)'
+        )
         if current_version < SCHEMA_VERSION:
             self.conn.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
         self.conn.commit()
 
     def save_task(self, task: Task) -> None:
-        with self._lock:
+        with self._write_tx():
             self.conn.execute(
                 'INSERT OR REPLACE INTO tasks (id, data) VALUES (?, ?)',
                 (task.id, task.model_dump_json()),
             )
-            self.conn.commit()
 
     def get_task(self, task_id: str) -> Task | None:
         with self._lock:
@@ -374,12 +486,35 @@ class Database:
         return [Task.model_validate_json(row['data']) for row in rows]
 
     def save_run(self, run: Run) -> None:
-        with self._lock:
+        with self._write_tx():
             self.conn.execute(
                 'INSERT OR REPLACE INTO runs (id, task_id, data) VALUES (?, ?, ?)',
                 (run.id, run.task_id, run.model_dump_json()),
             )
-            self.conn.commit()
+
+    def get_run(self, run_id: str, *, task_id: str | None = None) -> Run | None:
+        """Fetch a single run by primary key ``id`` (optionally verifying ``task_id``)."""
+        with self._lock:
+            if task_id is not None:
+                row = self.conn.execute(
+                    'SELECT data FROM runs WHERE id = ? AND task_id = ?',
+                    (run_id, task_id),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    'SELECT data FROM runs WHERE id = ?',
+                    (run_id,),
+                ).fetchone()
+        return Run.model_validate_json(row['data']) if row else None
+
+    def count_runs(self, task_id: str) -> int:
+        """Return total run count for ``task_id`` using covering index ``idx_runs_task_id``."""
+        with self._lock:
+            row = self.conn.execute(
+                'SELECT COUNT(*) AS cnt FROM runs WHERE task_id = ?',
+                (task_id,),
+            ).fetchone()
+        return int(row['cnt']) if row else 0
 
     def list_runs(self, task_id: str) -> list[Run]:
         """Return this task's runs oldest-first.
@@ -398,58 +533,81 @@ class Database:
         runs.sort(key=lambda run: run.round_index)
         return runs
 
+    @staticmethod
+    def _chunk_ids(ids: Iterable[str], chunk_size: int = 500) -> list[list[str]]:
+        unique = list(dict.fromkeys(ids))
+        return [unique[i:i + chunk_size] for i in range(0, len(unique), chunk_size)]
+
+    def list_runs_by_tasks(self, task_ids: Iterable[str]) -> dict[str, list[Run]]:
+        """Batch-load runs grouped by ``task_id`` to eliminate N+1 queries."""
+        chunks = self._chunk_ids(task_ids)
+        if not chunks:
+            return {}
+        grouped: dict[str, list[Run]] = {tid: [] for chunk in chunks for tid in chunk}
+        with self._lock:
+            for chunk in chunks:
+                placeholders = ','.join('?' for _ in chunk)
+                rows = self.conn.execute(
+                    f'SELECT task_id, data FROM runs WHERE task_id IN ({placeholders}) ORDER BY rowid ASC',
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    grouped[row['task_id']].append(Run.model_validate_json(row['data']))
+        for runs in grouped.values():
+            runs.sort(key=lambda run: run.round_index)
+        return grouped
+
     def _current_max_event_seq_locked(self, task_id: str) -> int:
         # Always query SQLite directly (indexed O(log N) lookup via task_event_seq
         # PK and idx_events_task_seq) so multiple connections / processes opening
         # the same DB file never read a stale in-memory sequence cache.
-        seq_row = self.conn.execute(
-            'SELECT last_seq FROM task_event_seq WHERE task_id = ?',
-            (task_id,),
+        row = self.conn.execute(
+            '''
+            SELECT MAX(
+              COALESCE((SELECT last_seq FROM task_event_seq WHERE task_id = ?), 0),
+              COALESCE((SELECT MAX(seq) FROM events WHERE task_id = ?), 0)
+            ) AS m
+            ''',
+            (task_id, task_id),
         ).fetchone()
-        ev_row = self.conn.execute(
-            'SELECT COALESCE(MAX(seq), 0) AS m FROM events WHERE task_id = ?',
-            (task_id,),
-        ).fetchone()
-        seq_val = int(seq_row['last_seq']) if seq_row is not None else 0
-        ev_val = int(ev_row['m']) if (ev_row is not None and ev_row['m'] is not None) else 0
-        return max(seq_val, ev_val)
+        return int(row['m']) if (row is not None and row['m'] is not None) else 0
 
     def max_event_seq(self, task_id: str) -> int:
         with self._lock:
             return self._current_max_event_seq_locked(task_id)
 
     def append_event(self, event: Event) -> None:
-        with self._lock:
-            nested = self.conn.in_transaction
-            if nested:
-                self.conn.execute('SAVEPOINT amc_append_event')
-            else:
-                self.conn.execute('BEGIN IMMEDIATE')
+        with self._write_tx(immediate=True):
+            self.conn.execute(
+                'INSERT OR REPLACE INTO events (id, task_id, run_id, seq, data) VALUES (?, ?, ?, ?, ?)',
+                (event.id, event.task_id, event.run_id, event.seq, event.model_dump_json()),
+            )
+            self.conn.execute(
+                '''
+                INSERT INTO task_event_seq (task_id, last_seq) VALUES (?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET last_seq = MAX(last_seq, excluded.last_seq)
+                ''',
+                (event.task_id, int(event.seq)),
+            )
+
+    def _touch_task_updated_at_locked(self, task_id: str, ts: float) -> None:
+        if self._has_json1:
             try:
                 self.conn.execute(
-                    'INSERT OR REPLACE INTO events (id, task_id, run_id, seq, data) VALUES (?, ?, ?, ?, ?)',
-                    (event.id, event.task_id, event.run_id, event.seq, event.model_dump_json()),
+                    "UPDATE tasks SET data = json_set(data, '$.updated_at', ?) WHERE id = ?",
+                    (ts, task_id),
                 )
-                self.conn.execute(
-                    '''
-                    INSERT INTO task_event_seq (task_id, last_seq) VALUES (?, ?)
-                    ON CONFLICT(task_id) DO UPDATE SET last_seq = MAX(last_seq, excluded.last_seq)
-                    ''',
-                    (event.task_id, int(event.seq)),
-                )
-                if nested:
-                    self.conn.execute('RELEASE SAVEPOINT amc_append_event')
-                self.conn.commit()
-            except Exception:
-                try:
-                    if nested:
-                        self.conn.execute('ROLLBACK TO SAVEPOINT amc_append_event')
-                        self.conn.execute('RELEASE SAVEPOINT amc_append_event')
-                    else:
-                        self.conn.rollback()
-                except Exception:
-                    pass
-                raise
+                return
+            except sqlite3.OperationalError:
+                pass
+        row = self.conn.execute('SELECT data FROM tasks WHERE id = ?', (task_id,)).fetchone()
+        if row is not None:
+            task = Task.model_validate_json(row['data'])
+            task.updated_at = ts
+            self.conn.execute(
+                'INSERT OR REPLACE INTO tasks (id, data) VALUES (?, ?)',
+                (task.id, task.model_dump_json()),
+            )
 
     def append_event_auto_seq(
         self,
@@ -467,64 +625,45 @@ class Database:
         transaction so even separate connections/processes sharing the same SQLite
         file can never allocate duplicate sequence numbers.
         """
-        with self._lock:
-            nested = self.conn.in_transaction
-            if nested:
-                self.conn.execute('SAVEPOINT amc_append_auto_event')
-            else:
-                self.conn.execute('BEGIN IMMEDIATE')
-            try:
-                next_seq = self._current_max_event_seq_locked(task_id) + 1
-                event_ts = time.time() if ts is None else float(ts)
-                event = Event(
-                    task_id=task_id,
-                    run_id=run_id,
-                    seq=next_seq,
-                    ts=event_ts,
-                    kind=kind,
-                    level=level,
-                    payload=payload,
-                )
-                self.conn.execute(
-                    'INSERT INTO events (id, task_id, run_id, seq, data) VALUES (?, ?, ?, ?, ?)',
-                    (event.id, event.task_id, event.run_id, event.seq, event.model_dump_json()),
-                )
-                self.conn.execute(
-                    '''
-                    INSERT INTO task_event_seq (task_id, last_seq) VALUES (?, ?)
-                    ON CONFLICT(task_id) DO UPDATE SET last_seq = MAX(last_seq, excluded.last_seq)
-                    ''',
-                    (task_id, next_seq),
-                )
-                if touch_task:
-                    row = self.conn.execute('SELECT data FROM tasks WHERE id = ?', (task_id,)).fetchone()
-                    if row is not None:
-                        task = Task.model_validate_json(row['data'])
-                        task.updated_at = event.ts
-                        self.conn.execute(
-                            'INSERT OR REPLACE INTO tasks (id, data) VALUES (?, ?)',
-                            (task.id, task.model_dump_json()),
-                        )
-                if nested:
-                    self.conn.execute('RELEASE SAVEPOINT amc_append_auto_event')
-                self.conn.commit()
-                return event
-            except Exception:
-                try:
-                    if nested:
-                        self.conn.execute('ROLLBACK TO SAVEPOINT amc_append_auto_event')
-                        self.conn.execute('RELEASE SAVEPOINT amc_append_auto_event')
-                    else:
-                        self.conn.rollback()
-                except Exception:
-                    pass
-                raise
+        with self._write_tx(immediate=True):
+            next_seq = self._current_max_event_seq_locked(task_id) + 1
+            event_ts = time.time() if ts is None else float(ts)
+            event = Event(
+                task_id=task_id,
+                run_id=run_id,
+                seq=next_seq,
+                ts=event_ts,
+                kind=kind,
+                level=level,
+                payload=payload,
+            )
+            self.conn.execute(
+                'INSERT INTO events (id, task_id, run_id, seq, data) VALUES (?, ?, ?, ?, ?)',
+                (event.id, event.task_id, event.run_id, event.seq, event.model_dump_json()),
+            )
+            self.conn.execute(
+                '''
+                INSERT INTO task_event_seq (task_id, last_seq) VALUES (?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET last_seq = MAX(last_seq, excluded.last_seq)
+                ''',
+                (task_id, next_seq),
+            )
+            if touch_task:
+                self._touch_task_updated_at_locked(task_id, event.ts)
+            return event
 
-    def list_events(self, task_id: str) -> list[Event]:
+    def list_events(self, task_id: str, *, run_id: str | None = None) -> list[Event]:
         with self._lock:
-            rows = self.conn.execute(
-                'SELECT data FROM events WHERE task_id = ? ORDER BY seq ASC, rowid ASC', (task_id,)
-            ).fetchall()
+            if run_id is not None:
+                rows = self.conn.execute(
+                    'SELECT data FROM events WHERE task_id = ? AND run_id = ? ORDER BY seq ASC, rowid ASC',
+                    (task_id, run_id),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    'SELECT data FROM events WHERE task_id = ? ORDER BY seq ASC, rowid ASC',
+                    (task_id,),
+                ).fetchall()
         return [Event.model_validate_json(row['data']) for row in rows]
 
     def list_events_after(
@@ -549,12 +688,11 @@ class Database:
         return [Event.model_validate_json(row['data']) for row in rows]
 
     def save_check_run(self, check_run: CheckRun) -> None:
-        with self._lock:
+        with self._write_tx():
             self.conn.execute(
                 'INSERT OR REPLACE INTO check_runs (id, task_id, data) VALUES (?, ?, ?)',
                 (check_run.id, check_run.task_id, check_run.model_dump_json()),
             )
-            self.conn.commit()
 
     def list_check_runs(self, task_id: str) -> list[CheckRun]:
         with self._lock:
@@ -637,7 +775,7 @@ class Database:
         return int(max_row['m']) if (max_row is not None and max_row['m'] is not None) else 0
 
     def set_synced_round(self, task_id: str, round_index: int) -> None:
-        with self._lock:
+        with self._write_tx():
             self.conn.execute(
                 '''
                 INSERT INTO finding_sync_state (task_id, last_synced_round) VALUES (?, ?)
@@ -645,7 +783,6 @@ class Database:
                 ''',
                 (task_id, int(round_index)),
             )
-            self.conn.commit()
 
     def save_findings(
         self,
@@ -684,33 +821,20 @@ class Database:
               previous_line = excluded.previous_line,
               updated_at = excluded.updated_at
         '''
-        with self._lock:
-            outer_tx = self.conn.in_transaction
-            self.conn.execute('SAVEPOINT amc_save_findings')
-            try:
-                for item in items:
-                    self.conn.execute(sql, self._finding_params(item))
-                if synced_round is not None:
-                    target_task = task_id or (items[0].task_id if items else None)
-                    if target_task is not None:
-                        self.conn.execute(
-                            '''
-                            INSERT INTO finding_sync_state (task_id, last_synced_round) VALUES (?, ?)
-                            ON CONFLICT(task_id) DO UPDATE SET
-                              last_synced_round = MAX(last_synced_round, excluded.last_synced_round)
-                            ''',
-                            (target_task, int(synced_round)),
-                        )
-                self.conn.execute('RELEASE SAVEPOINT amc_save_findings')
-                if not outer_tx:
-                    self.conn.commit()
-            except Exception:
-                try:
-                    self.conn.execute('ROLLBACK TO SAVEPOINT amc_save_findings')
-                    self.conn.execute('RELEASE SAVEPOINT amc_save_findings')
-                except Exception:
-                    pass
-                raise
+        with self._write_tx():
+            if items:
+                self.conn.executemany(sql, (self._finding_params(item) for item in items))
+            if synced_round is not None:
+                target_task = task_id or (items[0].task_id if items else None)
+                if target_task is not None:
+                    self.conn.execute(
+                        '''
+                        INSERT INTO finding_sync_state (task_id, last_synced_round) VALUES (?, ?)
+                        ON CONFLICT(task_id) DO UPDATE SET
+                          last_synced_round = MAX(last_synced_round, excluded.last_synced_round)
+                        ''',
+                        (target_task, int(synced_round)),
+                    )
 
     @staticmethod
     def _row_to_attestation(row: sqlite3.Row) -> FindingAttestation:
@@ -756,38 +880,27 @@ class Database:
               trigger_path = excluded.trigger_path,
               created_at = excluded.created_at
         '''
-        with self._lock:
-            self.conn.execute('SAVEPOINT amc_save_attestations')
-            try:
-                for att in items:
-                    self.conn.execute(
-                        sql,
-                        (
-                            att.id,
-                            att.task_id,
-                            att.finding_id,
-                            att.kind,
-                            att.stance.value,
-                            att.backend,
-                            att.model,
-                            att.reasoning,
-                            1 if att.cross_model else 0,
-                            att.review_revision,
-                            att.rationale,
-                            att.evidence,
-                            att.trigger_path,
-                            float(att.created_at),
-                        ),
-                    )
-                self.conn.execute('RELEASE SAVEPOINT amc_save_attestations')
-                self.conn.commit()
-            except Exception:
-                try:
-                    self.conn.execute('ROLLBACK TO SAVEPOINT amc_save_attestations')
-                    self.conn.execute('RELEASE SAVEPOINT amc_save_attestations')
-                except Exception:
-                    pass
-                raise
+        params = (
+            (
+                att.id,
+                att.task_id,
+                att.finding_id,
+                att.kind,
+                att.stance.value,
+                att.backend,
+                att.model,
+                att.reasoning,
+                1 if att.cross_model else 0,
+                att.review_revision,
+                att.rationale,
+                att.evidence,
+                att.trigger_path,
+                float(att.created_at),
+            )
+            for att in items
+        )
+        with self._write_tx():
+            self.conn.executemany(sql, params)
 
     def list_attestations(
         self,
@@ -835,6 +948,20 @@ class Database:
         finding.attestations = [self._row_to_attestation(r) for r in att_rows]
         return finding
 
+    @staticmethod
+    def _sort_findings(findings: list[TrackedFinding]) -> list[TrackedFinding]:
+        findings.sort(
+            key=lambda f: (
+                1 if f.status in _CLOSED_STATUSES else 0,
+                _SEVERITY_RANK.get(f.severity.lower(), 9),
+                _STATUS_RANK.get(f.status, 9),
+                f.first_round,
+                f.created_at,
+                f.id,
+            )
+        )
+        return findings
+
     def list_findings(self, task_id: str) -> list[TrackedFinding]:
         with self._lock:
             rows = self.conn.execute(
@@ -858,54 +985,128 @@ class Database:
             finding = self._row_to_finding(row)
             finding.attestations = by_finding.get(finding.id, [])
             findings.append(finding)
-        findings.sort(
-            key=lambda f: (
-                1 if f.status in _CLOSED_STATUSES else 0,
-                _SEVERITY_RANK.get(f.severity.lower(), 9),
-                _STATUS_RANK.get(f.status, 9),
-                f.first_round,
-                f.created_at,
-                f.id,
-            )
-        )
-        return findings
+        return self._sort_findings(findings)
+
+    def list_findings_by_tasks(self, task_ids: Iterable[str]) -> dict[str, list[TrackedFinding]]:
+        """Batch-load findings + attestations grouped by ``task_id`` (eliminates N+1)."""
+        chunks = self._chunk_ids(task_ids)
+        if not chunks:
+            return {}
+        grouped: dict[str, list[TrackedFinding]] = {tid: [] for chunk in chunks for tid in chunk}
+        by_finding: dict[tuple[str, str], list[FindingAttestation]] = {}
+        finding_rows: list[sqlite3.Row] = []
+        with self._lock:
+            for chunk in chunks:
+                placeholders = ','.join('?' for _ in chunk)
+                finding_rows.extend(
+                    self.conn.execute(
+                        f'SELECT * FROM findings WHERE task_id IN ({placeholders}) ORDER BY created_at ASC, id ASC',
+                        chunk,
+                    ).fetchall()
+                )
+                att_rows = self.conn.execute(
+                    f'''
+                    SELECT * FROM finding_attestations
+                    WHERE task_id IN ({placeholders})
+                    ORDER BY created_at ASC, id ASC
+                    ''',
+                    chunk,
+                ).fetchall()
+                for att_row in att_rows:
+                    att = self._row_to_attestation(att_row)
+                    by_finding.setdefault((att.task_id, att.finding_id), []).append(att)
+        for row in finding_rows:
+            finding = self._row_to_finding(row)
+            finding.attestations = by_finding.get((finding.task_id, finding.id), [])
+            grouped[finding.task_id].append(finding)
+        for items in grouped.values():
+            self._sort_findings(items)
+        return grouped
+
+    def get_finding_stats(self, task_ids: Iterable[str] | None = None) -> dict[str, object]:
+        """Compute finding and attestation counts directly via indexed SQL aggregation."""
+        by_severity: dict[str, int] = {}
+        by_status: dict[str, int] = {}
+        falsification_by_stance: dict[str, int] = {'confirmed': 0, 'disputed': 0, 'uncertain': 0}
+        total_attestations = 0
+        with self._lock:
+            if task_ids is None:
+                finding_aggs = self.conn.execute(
+                    'SELECT LOWER(severity) AS sev, status, COUNT(*) AS cnt FROM findings GROUP BY LOWER(severity), status'
+                ).fetchall()
+                att_aggs = self.conn.execute(
+                    'SELECT kind, stance, COUNT(*) AS cnt FROM finding_attestations GROUP BY kind, stance'
+                ).fetchall()
+            else:
+                chunks = self._chunk_ids(task_ids)
+                finding_aggs = []
+                att_aggs = []
+                for chunk in chunks:
+                    placeholders = ','.join('?' for _ in chunk)
+                    finding_aggs.extend(
+                        self.conn.execute(
+                            f'SELECT LOWER(severity) AS sev, status, COUNT(*) AS cnt '
+                            f'FROM findings WHERE task_id IN ({placeholders}) '
+                            f'GROUP BY LOWER(severity), status',
+                            chunk,
+                        ).fetchall()
+                    )
+                    att_aggs.extend(
+                        self.conn.execute(
+                            f'SELECT kind, stance, COUNT(*) AS cnt '
+                            f'FROM finding_attestations WHERE task_id IN ({placeholders}) '
+                            f'GROUP BY kind, stance',
+                            chunk,
+                        ).fetchall()
+                    )
+        total = 0
+        closed = 0
+        closed_values = {s.value for s in _CLOSED_STATUSES}
+        for row in finding_aggs:
+            cnt = int(row['cnt'])
+            sev = str(row['sev'] or '')
+            status = str(row['status'] or '')
+            total += cnt
+            if status in closed_values:
+                closed += cnt
+            by_severity[sev] = by_severity.get(sev, 0) + cnt
+            by_status[status] = by_status.get(status, 0) + cnt
+        for row in att_aggs:
+            cnt = int(row['cnt'])
+            total_attestations += cnt
+            if row['kind'] == 'falsification' and row['stance'] in falsification_by_stance:
+                falsification_by_stance[row['stance']] += cnt
+        return {
+            'total': total,
+            'open': total - closed,
+            'closed': closed,
+            'by_severity': dict(sorted(by_severity.items())),
+            'by_status': dict(sorted(by_status.items())),
+            'total_attestations': total_attestations,
+            'falsification_by_stance': falsification_by_stance,
+        }
 
     def delete_findings(self, task_id: str) -> None:
-        with self._lock:
+        with self._write_tx():
             self.conn.execute('DELETE FROM finding_attestations WHERE task_id = ?', (task_id,))
             self.conn.execute('DELETE FROM findings WHERE task_id = ?', (task_id,))
             self.conn.execute('DELETE FROM finding_sync_state WHERE task_id = ?', (task_id,))
-            self.conn.commit()
 
     def delete_task(self, task_id: str) -> bool:
         """Atomically delete a task and all of its runs, events, checks, and findings."""
-        with self._lock:
-            in_outer_tx = self.conn.in_transaction
-            self.conn.execute('SAVEPOINT amc_delete_task')
-            try:
-                cur = self.conn.execute('DELETE FROM tasks WHERE id = ?', (task_id,))
-                if cur.rowcount == 0:
-                    self.conn.execute('RELEASE SAVEPOINT amc_delete_task')
-                    return False
-                self.conn.execute('DELETE FROM runs WHERE task_id = ?', (task_id,))
-                self.conn.execute('DELETE FROM events WHERE task_id = ?', (task_id,))
-                self.conn.execute('DELETE FROM check_runs WHERE task_id = ?', (task_id,))
-                self.conn.execute('DELETE FROM finding_attestations WHERE task_id = ?', (task_id,))
-                self.conn.execute('DELETE FROM findings WHERE task_id = ?', (task_id,))
-                self.conn.execute('DELETE FROM finding_sync_state WHERE task_id = ?', (task_id,))
-                self.conn.execute('DELETE FROM task_event_seq WHERE task_id = ?', (task_id,))
-                self.conn.execute('DELETE FROM task_leases WHERE task_id = ?', (task_id,))
-                self.conn.execute('RELEASE SAVEPOINT amc_delete_task')
-                if not in_outer_tx:
-                    self.conn.commit()
-                return True
-            except Exception:
-                try:
-                    self.conn.execute('ROLLBACK TO SAVEPOINT amc_delete_task')
-                    self.conn.execute('RELEASE SAVEPOINT amc_delete_task')
-                except Exception:
-                    pass
-                raise
+        with self._write_tx():
+            cur = self.conn.execute('DELETE FROM tasks WHERE id = ?', (task_id,))
+            if cur.rowcount == 0:
+                return False
+            self.conn.execute('DELETE FROM runs WHERE task_id = ?', (task_id,))
+            self.conn.execute('DELETE FROM events WHERE task_id = ?', (task_id,))
+            self.conn.execute('DELETE FROM check_runs WHERE task_id = ?', (task_id,))
+            self.conn.execute('DELETE FROM finding_attestations WHERE task_id = ?', (task_id,))
+            self.conn.execute('DELETE FROM findings WHERE task_id = ?', (task_id,))
+            self.conn.execute('DELETE FROM finding_sync_state WHERE task_id = ?', (task_id,))
+            self.conn.execute('DELETE FROM task_event_seq WHERE task_id = ?', (task_id,))
+            self.conn.execute('DELETE FROM task_leases WHERE task_id = ?', (task_id,))
+            return True
 
     # ── Cross-process task leases (shared across Web, MCP, and CLI) ──
 
@@ -928,8 +1129,11 @@ class Database:
         now = time.time()
         with self._lock:
             nested = self.conn.in_transaction
+            sp_name: str | None = None
             if nested:
-                self.conn.execute('SAVEPOINT amc_acquire_lease')
+                self._sp_counter += 1
+                sp_name = f'amc_lease_{self._sp_counter}'
+                self.conn.execute(f'SAVEPOINT {sp_name}')
             else:
                 self.conn.execute('BEGIN IMMEDIATE')
             try:
@@ -945,8 +1149,8 @@ class Database:
                     )
                     is_live = _is_pid_alive(existing_pid) and not_expired
                     if is_live:
-                        if nested:
-                            self.conn.execute('RELEASE SAVEPOINT amc_acquire_lease')
+                        if sp_name is not None:
+                            self.conn.execute(f'RELEASE SAVEPOINT {sp_name}')
                         else:
                             self.conn.rollback()
                         return False
@@ -958,17 +1162,17 @@ class Database:
                     ''',
                     (task_id, owner_id, pid, reason, now, now),
                 )
-                if nested:
-                    self.conn.execute('RELEASE SAVEPOINT amc_acquire_lease')
+                if sp_name is not None:
+                    self.conn.execute(f'RELEASE SAVEPOINT {sp_name}')
                 else:
                     self.conn.commit()
                 return True
-            except Exception:
+            except BaseException:
                 try:
-                    if nested:
-                        self.conn.execute('ROLLBACK TO SAVEPOINT amc_acquire_lease')
-                        self.conn.execute('RELEASE SAVEPOINT amc_acquire_lease')
-                    else:
+                    if sp_name is not None:
+                        self.conn.execute(f'ROLLBACK TO SAVEPOINT {sp_name}')
+                        self.conn.execute(f'RELEASE SAVEPOINT {sp_name}')
+                    elif self.conn.in_transaction:
                         self.conn.rollback()
                 except Exception:
                     pass
@@ -976,67 +1180,70 @@ class Database:
 
     def renew_task_lease(self, task_id: str, owner_id: str) -> bool:
         """Refresh ``updated_at`` for an active lease owned by ``owner_id``."""
-        with self._lock:
-            try:
-                nested = self.conn.in_transaction
-                if nested:
-                    self.conn.execute('SAVEPOINT amc_renew_lease')
-                else:
-                    self.conn.execute('BEGIN IMMEDIATE')
-                try:
-                    cur = self.conn.execute(
-                        'UPDATE task_leases SET updated_at = ? WHERE task_id = ? AND owner_id = ?',
-                        (time.time(), task_id, owner_id),
-                    )
-                    if nested:
-                        self.conn.execute('RELEASE SAVEPOINT amc_renew_lease')
-                    else:
-                        self.conn.commit()
-                    return cur.rowcount > 0
-                except Exception:
-                    try:
-                        if nested:
-                            self.conn.execute('ROLLBACK TO SAVEPOINT amc_renew_lease')
-                            self.conn.execute('RELEASE SAVEPOINT amc_renew_lease')
-                        else:
-                            self.conn.rollback()
-                    except Exception:
-                        pass
-                    raise
-            except sqlite3.ProgrammingError:
-                return False
+        try:
+            with self._write_tx(immediate=True):
+                cur = self.conn.execute(
+                    'UPDATE task_leases SET updated_at = ? WHERE task_id = ? AND owner_id = ?',
+                    (time.time(), task_id, owner_id),
+                )
+                return cur.rowcount > 0
+        except sqlite3.ProgrammingError:
+            return False
 
     def release_task_lease(self, task_id: str, owner_id: str) -> bool:
         """Release a cross-process task lease owned by ``owner_id``."""
-        with self._lock:
-            try:
-                nested = self.conn.in_transaction
-                if nested:
-                    self.conn.execute('SAVEPOINT amc_release_lease')
-                else:
-                    self.conn.execute('BEGIN IMMEDIATE')
-                try:
+        try:
+            with self._write_tx(immediate=True):
+                cur = self.conn.execute(
+                    'DELETE FROM task_leases WHERE task_id = ? AND owner_id = ?',
+                    (task_id, owner_id),
+                )
+                return cur.rowcount > 0
+        except sqlite3.ProgrammingError:
+            return False
+
+    def cleanup_expired_leases(
+        self,
+        *,
+        stale_after_sec: float | None = None,
+        reclaim_dead_pids: bool = True,
+    ) -> int:
+        """Remove stale leases (older than ``stale_after_sec`` and/or owned by dead PIDs).
+
+        Uses ``idx_task_leases_updated_at`` for TTL-based deletion and runs atomically
+        inside a write transaction so concurrent acquirers never observe partial cleanup.
+        """
+        now = time.time()
+        removed = 0
+        try:
+            with self._write_tx(immediate=True):
+                if stale_after_sec is not None:
+                    cutoff = now - float(stale_after_sec)
                     cur = self.conn.execute(
-                        'DELETE FROM task_leases WHERE task_id = ? AND owner_id = ?',
-                        (task_id, owner_id),
+                        'DELETE FROM task_leases WHERE updated_at < ?',
+                        (cutoff,),
                     )
-                    if nested:
-                        self.conn.execute('RELEASE SAVEPOINT amc_release_lease')
-                    else:
-                        self.conn.commit()
-                    return cur.rowcount > 0
-                except Exception:
-                    try:
-                        if nested:
-                            self.conn.execute('ROLLBACK TO SAVEPOINT amc_release_lease')
-                            self.conn.execute('RELEASE SAVEPOINT amc_release_lease')
-                        else:
-                            self.conn.rollback()
-                    except Exception:
-                        pass
-                    raise
-            except sqlite3.ProgrammingError:
-                return False
+                    removed += max(0, int(cur.rowcount))
+                if reclaim_dead_pids:
+                    rows = self.conn.execute(
+                        'SELECT task_id, owner_pid FROM task_leases'
+                    ).fetchall()
+                    dead_ids = [
+                        row['task_id']
+                        for row in rows
+                        if not _is_pid_alive(int(row['owner_pid']))
+                    ]
+                    if dead_ids:
+                        for chunk in self._chunk_ids(dead_ids):
+                            placeholders = ','.join('?' for _ in chunk)
+                            cur = self.conn.execute(
+                                f'DELETE FROM task_leases WHERE task_id IN ({placeholders})',
+                                chunk,
+                            )
+                            removed += max(0, int(cur.rowcount))
+                return removed
+        except sqlite3.ProgrammingError:
+            return removed
 
     def get_task_lease(self, task_id: str, *, stale_after_sec: float | None = None) -> dict | None:
         """Return the live cross-process lease for ``task_id``, or ``None`` if unheld/stale."""

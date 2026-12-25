@@ -12,7 +12,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -31,6 +31,7 @@ from agent_mission_control.core.mission_engine import MissionEngine
 from agent_mission_control.core.models import EventLevel, Run, RunSettings, Task, TaskStatus
 from agent_mission_control.core.path_filter import filter_review_paths, filter_unified_diff
 from agent_mission_control.core.proc import (
+    _close_pipes_if_idle,
     mark_termination_requested,
     spawn_managed_process,
     terminate_process_tree,
@@ -99,6 +100,8 @@ class ActiveProcess:
     # abort_task reads it consistently; it labels the abort event and tells
     # a failed launch whether there is a worktree to clean up.
     phase: str = 'preflight'
+    # Signalled alongside cancel_requested so probe/stream waits wake immediately.
+    cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
 class ExecutionService:
@@ -167,6 +170,49 @@ class ExecutionService:
             current = self._busy_ops.get(task_id)
             if current is not None and (reason is None or current == reason):
                 self._busy_ops.pop(task_id, None)
+
+    def _get_run(self, task_id: str, run_id: str) -> Run | None:
+        get_run = getattr(self.db, 'get_run', None)
+        if callable(get_run):
+            return get_run(run_id, task_id=task_id)
+        return next((r for r in self.db.list_runs(task_id) if r.id == run_id), None)
+
+    def _count_runs(self, task_id: str) -> int:
+        count_runs = getattr(self.db, 'count_runs', None)
+        if callable(count_runs):
+            return int(count_runs(task_id))
+        return len(self.db.list_runs(task_id))
+
+    def _list_run_events(self, task_id: str, run_id: str) -> list:
+        try:
+            return self.db.list_events(task_id, run_id=run_id)
+        except TypeError:
+            return self.db.list_events(task_id)
+
+    def _release_slot_and_lease(
+        self,
+        task_id: str,
+        *,
+        expected: ActiveProcess | None = None,
+    ) -> None:
+        """Release the SQLite cross-process lease BEFORE clearing the local slot.
+
+        Releasing the DB lease first ensures that once the local slot is freed,
+        another thread in this process cannot immediately observe an empty
+        ``_active`` entry while the SQLite lease is still held.
+        """
+        with self._lock:
+            current = self._active.get(task_id)
+            owned = current is not None and (expected is None or current is expected)
+        if not owned:
+            return
+        try:
+            self.db.release_task_lease(task_id, self._lease_owner_id)
+        finally:
+            with self._lock:
+                current = self._active.get(task_id)
+                if current is not None and (expected is None or current is expected):
+                    self._active.pop(task_id, None)
 
     def is_active(self, task_id: str) -> bool:
         with self._lock:
@@ -245,22 +291,10 @@ class ExecutionService:
         try:
             latest_task = self.db.get_task(task_id)
         except BaseException:
-            popped = False
-            with self._lock:
-                if self._active.get(task_id) is placeholder:
-                    self._active.pop(task_id, None)
-                    popped = True
-            if popped:
-                self.db.release_task_lease(task_id, self._lease_owner_id)
+            self._release_slot_and_lease(task_id, expected=placeholder)
             raise
         if latest_task is None:
-            popped = False
-            with self._lock:
-                if self._active.get(task_id) is placeholder:
-                    self._active.pop(task_id, None)
-                    popped = True
-            if popped:
-                self.db.release_task_lease(task_id, self._lease_owner_id)
+            self._release_slot_and_lease(task_id, expected=placeholder)
             raise KeyError(f'task not found: {task_id}')
         task = latest_task
         try:
@@ -274,16 +308,10 @@ class ExecutionService:
             except Exception:
                 logger.exception('failed to settle task %s after an unsuccessful launch', task_id)
             finally:
-                popped = False
-                with self._lock:
-                    # Pop only our own reservation: if the entry was replaced
-                    # (a started round re-registers with its real process), it
-                    # belongs to that round and must survive this unwind.
-                    if self._active.get(task_id) is placeholder:
-                        self._active.pop(task_id, None)
-                        popped = True
-                if popped:
-                    self.db.release_task_lease(task_id, self._lease_owner_id)
+                # Pop only our own reservation: if the entry was replaced
+                # (a started round re-registers with its real process), it
+                # belongs to that round and must survive this unwind.
+                self._release_slot_and_lease(task_id, expected=placeholder)
             raise
 
     def _build_adapter(self, settings: RunSettings) -> RunnerAdapter | None:
@@ -421,7 +449,7 @@ class ExecutionService:
         # abort_task and the worker honours the flag before launching.
         with self.db.locked():
             self._raise_if_cancelled(placeholder)
-            round_index = len(self.db.list_runs(task.id)) + 1
+            round_index = self._count_runs(task.id) + 1
             run = Run(
                 task_id=task.id,
                 backend=effective_settings.agent,
@@ -478,7 +506,7 @@ class ExecutionService:
         if placeholder.run_id is not None:
             # Only reachable if the handoff broke after creating the Run (a
             # database or thread-start error); never leave it 'running'.
-            run = next((r for r in self.db.list_runs(task_id) if r.id == placeholder.run_id), None)
+            run = self._get_run(task_id, placeholder.run_id)
             if run is not None and run.status == 'running':
                 run.status = 'aborted' if cancelled else 'failed'
                 run.ended_at = time.time()
@@ -524,7 +552,7 @@ class ExecutionService:
                 if active.cancel_requested or self.db.get_task(task_id) is None:
                     return False
                 if active.run_id is not None:
-                    run = next((r for r in self.db.list_runs(task_id) if r.id == active.run_id), None)
+                    run = self._get_run(task_id, active.run_id)
                     if run is None or run.status != 'running':
                         # Finalisation takes this lock too, so a round that
                         # already completed cannot accept a late abort while
@@ -540,6 +568,7 @@ class ExecutionService:
                 # change on the starting thread checks the flag under this
                 # lock, and the worker checks it before launching the agent.
                 active.cancel_requested = True
+                active.cancel_event.set()
                 self.mission.set_stage(task_id, status=TaskStatus.ABORTED, stage='aborted')
                 self.mission.append_event(
                     task_id=task_id,
@@ -560,7 +589,7 @@ class ExecutionService:
                 run.status = 'aborted'
                 # Partial agent output must never certify a cancelled review.
                 run.review_result = ReviewResultService.extract_result(
-                    events=self.db.list_events(task_id), run=run, language=language
+                    events=self._list_run_events(task_id, run.id), run=run, language=language
                 )
             self.db.save_run(run)
             if task is not None:
@@ -631,13 +660,18 @@ class ExecutionService:
         language: str = 'en',
         adapter=None,
     ) -> None:
-        task = self.db.get_task(task_id)
-        run = next((item for item in self.db.list_runs(task_id) if item.id == run_id), None)
-        if task is None or run is None:
-            return
-
+        task: Task | None = None
+        run: Run | None = None
         proc: subprocess.Popen[str] | None = None
+        stdout_thread: threading.Thread | None = None
+        stderr_thread: threading.Thread | None = None
+        stop_pumps = threading.Event()
         try:
+            task = self.db.get_task(task_id)
+            run = self._get_run(task_id, run_id)
+            if task is None or run is None:
+                return
+
             # An abort accepted during the handoff found no process to kill;
             # it is honoured here, before any agent exists.
             with self._lock:
@@ -704,47 +738,87 @@ class ExecutionService:
                 # normal exit path below finalise the round as aborted.
                 self._terminate_process(proc)
 
-            line_queue: queue.Queue[tuple[str, str]] = queue.Queue()
-            last_activity_at = time.time()
+            # Bounded queue caps RAM under chatty CLIs while explicit EOF
+            # sentinels wake the consumer immediately on pipe close (eliminating
+            # the 500ms queue timeout stall on every completed/aborted round).
+            line_queue: queue.Queue[tuple[str, str | None]] = queue.Queue(maxsize=2048)
+            last_activity_at = time.monotonic()
 
-            def pump(stream_name: str, stream):
+            def _put_eof(stream_name: str) -> None:
+                while True:
+                    try:
+                        line_queue.put(('__eof__', stream_name), timeout=0.05)
+                        return
+                    except queue.Full:
+                        if stop_pumps.is_set():
+                            try:
+                                line_queue.get_nowait()
+                            except queue.Empty:
+                                pass
+
+            def pump(stream_name: str, stream) -> None:
+                if stream is None:
+                    _put_eof(stream_name)
+                    return
                 try:
                     for line in iter(stream.readline, ''):
-                        line_queue.put((stream_name, line))
+                        while not stop_pumps.is_set():
+                            try:
+                                line_queue.put((stream_name, line), timeout=0.1)
+                                break
+                            except queue.Full:
+                                continue
+                        if stop_pumps.is_set():
+                            break
+                except Exception:
+                    pass
                 finally:
-                    stream.close()
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                    _put_eof(stream_name)
 
             stdout_thread = threading.Thread(target=pump, args=('stdout', proc.stdout), daemon=True)
             stderr_thread = threading.Thread(target=pump, args=('stderr', proc.stderr), daemon=True)
             stdout_thread.start()
             stderr_thread.start()
+            open_streams = 2
 
-            while stdout_thread.is_alive() or stderr_thread.is_alive() or not line_queue.empty():
+            while open_streams > 0 or not line_queue.empty():
+                remaining_idle = idle_timeout_sec - (time.monotonic() - last_activity_at)
+                if remaining_idle <= 0 and line_queue.empty():
+                    stop_pumps.set()
+                    self.mission.append_event(
+                        task_id=task.id,
+                        run_id=run.id,
+                        kind='warning',
+                        level=EventLevel.WARNING,
+                        payload={
+                            'message': f'No new output for {idle_timeout_sec}s; terminating stalled review round',
+                            'reason': 'idle_timeout',
+                            'round_index': round_index,
+                        },
+                    )
+                    self._terminate_process(proc)
+                    raise IdleTimeoutError(f'No new output for {idle_timeout_sec}s')
                 try:
-                    stream_name, line = line_queue.get(timeout=0.5)
+                    stream_name, line = line_queue.get(timeout=min(0.1, max(0.01, remaining_idle)))
                 except queue.Empty:
                     # Do NOT call proc.poll() while reader threads are alive:
                     # reaping the leader before pipes hit EOF would release its
                     # PID/PGID and hide any grandchild still holding the pipes.
-                    if line_queue.empty() and not stdout_thread.is_alive() and not stderr_thread.is_alive():
+                    if open_streams == 0 and line_queue.empty():
                         break
-                    if time.time() - last_activity_at >= idle_timeout_sec:
-                        self.mission.append_event(
-                            task_id=task.id,
-                            run_id=run.id,
-                            kind='warning',
-                            level=EventLevel.WARNING,
-                            payload={
-                                'message': f'No new output for {idle_timeout_sec}s; terminating stalled review round',
-                                'reason': 'idle_timeout',
-                                'round_index': round_index,
-                            },
-                        )
-                        self._terminate_process(proc)
-                        raise IdleTimeoutError(f'No new output for {idle_timeout_sec}s')
                     continue
 
-                last_activity_at = time.time()
+                if stream_name == '__eof__':
+                    open_streams = max(0, open_streams - 1)
+                    continue
+                if line is None:
+                    continue
+
+                last_activity_at = time.monotonic()
                 events = adapter.parse_stdout_line(line) if stream_name == 'stdout' else adapter.parse_stderr_line(line)
                 for event in events:
                     agent_event_count += 1
@@ -762,13 +836,15 @@ class ExecutionService:
                         payload=event.payload,
                     )
 
+            stdout_thread.join(timeout=2.0)
+            stderr_thread.join(timeout=2.0)
             exit_code = wait_for_process_exit(proc, timeout=5)
             run.ended_at = time.time()
             run.exit_code = exit_code
             run.status = 'completed' if exit_code == 0 else 'failed'
             parse_started_at = time.perf_counter()
             run.review_result = ReviewResultService.extract_result(
-                events=self.db.list_events(task_id), run=run, language=language
+                events=self._list_run_events(task_id, run.id), run=run, language=language
             )
             parse_result_ms = int((time.perf_counter() - parse_started_at) * 1000)
             run.metrics.update({
@@ -818,14 +894,18 @@ class ExecutionService:
                 },
             )
         except Exception as exc:
+            stop_pumps.set()
             if proc is not None and proc.returncode is None:
                 self._terminate_process(proc)
+            if task is None or run is None:
+                logger.exception('review worker failed before loading task/run %s/%s', task_id, run_id)
+                return
             run.ended_at = time.time()
             run.exit_code = -2 if isinstance(exc, IdleTimeoutError) else -1
             run.status = 'failed'
             parse_started_at = time.perf_counter()
             run.review_result = ReviewResultService.extract_result(
-                events=self.db.list_events(task_id), run=run, language=language
+                events=self._list_run_events(task_id, run.id), run=run, language=language
             )
             parse_result_ms = int((time.perf_counter() - parse_started_at) * 1000)
             llm_elapsed_ms = int((time.perf_counter() - llm_started_at) * 1000) if 'llm_started_at' in locals() else 0
@@ -868,6 +948,13 @@ class ExecutionService:
                 },
             )
         finally:
+            stop_pumps.set()
+            if stdout_thread is not None:
+                stdout_thread.join(timeout=2.0)
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=2.0)
+            if proc is not None:
+                _close_pipes_if_idle(proc, ((stdout_thread, proc.stdout), (stderr_thread, proc.stderr)))
             try:
                 if task is not None and self._should_auto_cleanup_worktree(task.repo_path):
                     self._cleanup_task_worktree(
@@ -877,9 +964,7 @@ class ExecutionService:
                         reason='round_finished',
                     )
             finally:
-                with self._lock:
-                    self._active.pop(task.id, None)
-                self.db.release_task_lease(task.id, self._lease_owner_id)
+                self._release_slot_and_lease(task_id)
 
     @staticmethod
     def _terminate_process(proc: subprocess.Popen[str]) -> None:
@@ -953,6 +1038,7 @@ class ExecutionService:
                         active.process = probe_proc
             if cancelled_before_register:
                 self._terminate_process(probe_proc)
+                _close_pipes_if_idle(probe_proc)
                 raise RoundCancelledError('review round was cancelled before the preflight probe started')
             try:
                 stdout_text, stderr_text = self._await_probe(
@@ -1002,21 +1088,29 @@ class ExecutionService:
         """
         stdout_chunks: list[str] = []
         stderr_chunks: list[str] = []
+        streams_done = threading.Event()
+        streams_lock = threading.Lock()
+        remaining_streams = 2
 
         def drain(stream, target: list[str]) -> None:
-            if stream is None:
-                return
+            nonlocal remaining_streams
             try:
-                data = stream.read()
-                if data:
-                    target.append(data)
+                if stream is not None:
+                    data = stream.read()
+                    if data:
+                        target.append(data)
             except Exception:
                 pass
             finally:
-                try:
-                    stream.close()
-                except Exception:
-                    pass
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                with streams_lock:
+                    remaining_streams -= 1
+                    if remaining_streams <= 0:
+                        streams_done.set()
 
         stdout_thread = threading.Thread(target=drain, args=(probe_proc.stdout, stdout_chunks), daemon=True)
         stderr_thread = threading.Thread(target=drain, args=(probe_proc.stderr, stderr_chunks), daemon=True)
@@ -1024,31 +1118,34 @@ class ExecutionService:
         stderr_thread.start()
 
         deadline = time.monotonic() + probe_timeout_sec
-        while True:
-            cancelled = active is not None and active.cancel_requested
-            if cancelled or time.monotonic() >= deadline:
-                self._terminate_process(probe_proc)
-                stdout_thread.join(timeout=2)
-                stderr_thread.join(timeout=2)
-                if cancelled:
-                    raise RoundCancelledError(
-                        'review round was cancelled while the preflight probe was running'
+        try:
+            while True:
+                now = time.monotonic()
+                cancelled = active is not None and active.cancel_requested
+                if cancelled or now >= deadline:
+                    self._terminate_process(probe_proc)
+                    stdout_thread.join(timeout=2)
+                    stderr_thread.join(timeout=2)
+                    if cancelled:
+                        raise RoundCancelledError(
+                            'review round was cancelled while the preflight probe was running'
+                        ) from None
+                    raise PreflightError(
+                        f'{executable} preflight test timed out after {probe_timeout_sec}s. '
+                        f'The LLM backend may be unreachable or still cold-starting.'
                     ) from None
-                raise PreflightError(
-                    f'{executable} preflight test timed out after {probe_timeout_sec}s. '
-                    f'The LLM backend may be unreachable or still cold-starting.'
-                ) from None
 
-            if not stdout_thread.is_alive() and not stderr_thread.is_alive():
-                try:
-                    wait_for_process_exit(probe_proc, timeout=0.25)
-                    return ''.join(stdout_chunks), ''.join(stderr_chunks)
-                except subprocess.TimeoutExpired:
-                    continue
+                remaining = deadline - now
+                if streams_done.is_set() and not stdout_thread.is_alive() and not stderr_thread.is_alive():
+                    try:
+                        wait_for_process_exit(probe_proc, timeout=min(0.1, max(0.01, remaining)))
+                        return ''.join(stdout_chunks), ''.join(stderr_chunks)
+                    except subprocess.TimeoutExpired:
+                        continue
 
-            stdout_thread.join(timeout=0.05)
-            if not stdout_thread.is_alive():
-                stderr_thread.join(timeout=0.05)
+                streams_done.wait(timeout=min(0.025, max(0.005, remaining)))
+        finally:
+            _close_pipes_if_idle(probe_proc, ((stdout_thread, probe_proc.stdout), (stderr_thread, probe_proc.stderr)))
 
     @staticmethod
     def _idle_timeout_seconds(repo_path: str) -> int:

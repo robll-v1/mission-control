@@ -41,6 +41,7 @@ class EventSubscription:
         self._lock = threading.Lock()
         self._buffer: deque[Event] = deque()
         self._overflowed = False
+        self._overflow_count = 0
         self._shutdown = False
         self._closed = False
         self._wake_scheduled = False
@@ -65,33 +66,59 @@ class EventSubscription:
             self._wake_scheduled = False
             return False
 
-    def notify(self, item: Event | None) -> bool:
+    def _notify_with_status(self, item: Event | None) -> tuple[bool, bool]:
         """Thread-safely enqueue ``item`` (or shutdown sentinel ``None``).
 
-        Returns False if the subscriber is closed or its event loop is closed.
+        Returns ``(delivered, overflowed)``.
         """
         with self._lock:
             if item is None:
                 self._shutdown = True
                 self._closed = True
                 self._buffer.clear()
-                return self._schedule_wake_locked()
+                return self._schedule_wake_locked(), False
             if self._closed:
-                return False
+                return False, False
             if self._overflowed:
+                self._overflow_count += 1
                 # Already latched for DB resync; schedule wake only if not pending.
-                return self._schedule_wake_locked()
+                ok = self._schedule_wake_locked()
+                if not ok:
+                    self._closed = True
+                    self._buffer.clear()
+                return ok, ok
             if len(self._buffer) >= self._maxsize:
                 self._overflowed = True
+                self._overflow_count += 1
                 self._buffer.clear()
-                return self._schedule_wake_locked()
+                ok = self._schedule_wake_locked()
+                if not ok:
+                    self._closed = True
+                return ok, ok
             self._buffer.append(item)
-            return self._schedule_wake_locked()
+            ok = self._schedule_wake_locked()
+            if not ok:
+                self._closed = True
+                self._buffer.clear()
+            return ok, False
+
+    def notify(self, item: Event | None) -> bool:
+        """Thread-safely enqueue ``item`` (or shutdown sentinel ``None``).
+
+        Returns False if the subscriber is closed or its event loop is closed.
+        """
+        delivered, _ = self._notify_with_status(item)
+        return delivered
 
     @property
     def overflowed(self) -> bool:
         with self._lock:
             return self._overflowed
+
+    @property
+    def overflow_count(self) -> int:
+        with self._lock:
+            return self._overflow_count
 
     def consume_overflow(self) -> bool:
         """Clear the overflow flag and drain buffered items so caller can resync from DB."""
@@ -106,7 +133,7 @@ class EventSubscription:
         """Await the next item: ``('event', Event)``, ``('overflow', None)``, or ``('shutdown', None)``."""
         while True:
             with self._lock:
-                if self._shutdown:
+                if self._shutdown or self._closed:
                     return 'shutdown', None
                 if self._overflowed:
                     self._overflowed = False
@@ -121,8 +148,12 @@ class EventSubscription:
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
             self._closed = True
             self._buffer.clear()
+            # Wake any coroutine currently awaiting `wait_next()` so it exits cleanly.
+            self._schedule_wake_locked()
 
 
 class EventBus:
@@ -133,6 +164,8 @@ class EventBus:
         self._max_queue_size = max(1, max_queue_size)
         self._subscribers: dict[str, set[EventSubscription]] = {}
         self._closed = False
+        self._published_events = 0
+        self._overflow_events = 0
 
     def subscribe(
         self,
@@ -169,25 +202,43 @@ class EventBus:
         Returns the number of live subscribers notified.
         """
         with self._lock:
-            subs = list(self._subscribers.get(event.task_id, ()))
-        if not subs:
-            return 0
+            self._published_events += 1
+            raw = self._subscribers.get(event.task_id)
+            if not raw:
+                return 0
+            subs = tuple(raw)
         dead: list[EventSubscription] = []
         delivered = 0
+        overflowed_now = 0
         for sub in subs:
-            if sub.notify(event):
+            ok, overflowed = sub._notify_with_status(event)
+            if ok:
                 delivered += 1
+                if overflowed:
+                    overflowed_now += 1
             else:
                 dead.append(sub)
-        if dead:
+        if dead or overflowed_now:
             with self._lock:
-                current = self._subscribers.get(event.task_id)
-                if current is not None:
-                    for sub in dead:
-                        current.discard(sub)
-                    if not current:
-                        self._subscribers.pop(event.task_id, None)
+                self._overflow_events += overflowed_now
+                if dead:
+                    current = self._subscribers.get(event.task_id)
+                    if current is not None:
+                        for sub in dead:
+                            current.discard(sub)
+                        if not current:
+                            self._subscribers.pop(event.task_id, None)
         return delivered
+
+    def stats(self) -> dict[str, int]:
+        """Return lightweight bus telemetry counters."""
+        with self._lock:
+            return {
+                'active_tasks': len(self._subscribers),
+                'active_subscribers': sum(len(s) for s in self._subscribers.values()),
+                'published_events': self._published_events,
+                'overflow_events': self._overflow_events,
+            }
 
     def subscriber_count(self, task_id: str | None = None) -> int:
         with self._lock:
