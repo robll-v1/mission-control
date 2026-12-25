@@ -30,10 +30,17 @@ import re
 import time
 from collections import Counter
 from collections.abc import Callable
+from typing import Any
 
+from agent_mission_control.core.config import (
+    UNSET,
+    _UnsetType,
+    resolve_semantic_matching_config,
+)
 from agent_mission_control.core.db import Database
 from agent_mission_control.core.finding_matcher import (
     DiffRevisionState,
+    MatchResult,
     compute_fingerprint,
     is_generic_category,
     line_touches_hunks as _line_touches_hunks,
@@ -65,6 +72,38 @@ _OPEN_STATUSES = {
     FindingStatus.LIKELY_FIXED,
 }
 _SYNCABLE_VERDICTS = {ReviewVerdict.CLEAR, ReviewVerdict.CONCERNS}
+
+
+def _existing_snapshot_signature(
+    existing_list: list[TrackedFinding],
+) -> tuple[tuple[Any, ...], ...]:
+    return tuple(
+        (
+            e.id,
+            e.fingerprint,
+            e.path,
+            e.line,
+            e.category,
+            e.severity,
+            e.title,
+            e.detail,
+            e.last_round,
+        )
+        for e in existing_list
+    )
+
+
+def _resolve_semantic_judge(semantic_judge: Any, *, task: Task | None = None) -> Any:
+    if not isinstance(semantic_judge, _UnsetType):
+        return semantic_judge
+    repo_path = getattr(task, 'repo_path', None) if task is not None else None
+    trust_repo = getattr(task, 'source_type', '') != 'pull_request' if task is not None else True
+    cfg = resolve_semantic_matching_config(repo_path, trust_repo_config=trust_repo)
+    if not cfg['enabled']:
+        return None
+    from agent_mission_control.services.semantic_matcher import build_semantic_judge_from_config
+
+    return build_semantic_judge_from_config(repo_path, trust_repo_config=trust_repo)
 
 
 def diff_modified_ranges(
@@ -340,16 +379,25 @@ class FindingTracker:
         prev_completed_rev: str | None,
         get_diff: Callable[[str | None], DiffRevisionState],
         reconcile_absent: bool = True,
+        precomputed_assignments: list[tuple[int, int, MatchResult]] | None = None,
+        precomputed_existing_sig: tuple[tuple[Any, ...], ...] | None = None,
     ) -> tuple[list[TrackedFinding], list[TrackedFinding]]:
         existing_list = db.list_findings(task.id)
-        assignments = match_finding_lists(
-            incoming_list,
-            existing_list,
-            diff_state_for_pair=lambda _inc_idx, ext_idx: get_diff(
-                rev_by_round.get(existing_list[ext_idx].last_round) or prev_completed_rev
-            ),
-            same_snapshot=False,
-        )
+        if (
+            precomputed_assignments is not None
+            and precomputed_existing_sig is not None
+            and _existing_snapshot_signature(existing_list) == precomputed_existing_sig
+        ):
+            assignments = precomputed_assignments
+        else:
+            assignments = match_finding_lists(
+                incoming_list,
+                existing_list,
+                diff_state_for_pair=lambda _inc_idx, ext_idx: get_diff(
+                    rev_by_round.get(existing_list[ext_idx].last_round) or prev_completed_rev
+                ),
+                same_snapshot=False,
+            )
         matched_inc: dict[int, int] = {inc_idx: ext_idx for inc_idx, ext_idx, _res in assignments}
         matched_ext: set[int] = {ext_idx for _inc_idx, ext_idx, _res in assignments}
 
@@ -499,6 +547,7 @@ class FindingTracker:
         reconcile_absent: bool = True,
         now: float | None = None,
         fallback_prev_revision: str | None = None,
+        semantic_judge: Any = UNSET,
     ) -> tuple[list[TrackedFinding], list[TrackedFinding], int]:
         """Reconcile Blind Jury merged findings through FindingTracker semantics.
 
@@ -509,14 +558,17 @@ class FindingTracker:
         ``finding_sync_state`` consistent so neither prior nor subsequent normal
         rounds are skipped or replayed. Returns ``(ordered_incoming, all_findings, jury_round)``.
         """
+        resolved_judge = _resolve_semantic_judge(semantic_judge, task=task)
+
+        # Phase 1: catch up any unsynced prior runs (without holding db.locked() across I/O),
+        # then snapshot prior revisions & existing findings under a short db.locked().
+        FindingTracker.backfill_task_findings(
+            db=db,
+            task=task,
+            semantic_judge=resolved_judge,
+        )
         with db.locked():
             runs = db.list_runs(task.id)
-            FindingTracker.backfill_task_findings(db=db, task=task, rounds=runs)
-
-            max_syncable_run_round = max(
-                (item.round_index for item in runs if _is_syncable_run(item)),
-                default=0,
-            )
             rev_by_round, prev_completed_rev = _collect_prior_revisions(
                 db=db,
                 task_id=task.id,
@@ -524,31 +576,62 @@ class FindingTracker:
                 current_run=None,
                 fallback_prev_revision=fallback_prev_revision,
             )
-
             existing_list = db.list_findings(task.id)
-            max_existing_round = max((ext.last_round for ext in existing_list), default=0)
-            synced_run_round = max_syncable_run_round if max_syncable_run_round > 0 else 0
-            # First review on a fresh task starts at round 1; subsequent passes increment cleanly.
-            if existing_list or max_syncable_run_round > 0:
-                target_round = max(max_existing_round, max_syncable_run_round) + 1
-            else:
-                target_round = 1
+            existing_sig = _existing_snapshot_signature(existing_list)
 
-            ts = now if now is not None else time.time()
-            diff_cache: dict[tuple[str | None, str | None], DiffRevisionState] = {}
+        # Phase 2: run git diffs and semantic judge strictly OUTSIDE db.locked() and
+        # SQLite transactions so concurrent API/SSE reads never block during LLM I/O.
+        ts = now if now is not None else time.time()
+        diff_cache: dict[tuple[str | None, str | None], DiffRevisionState] = {}
 
-            def get_diff(old_rev: str | None) -> DiffRevisionState:
-                key = (old_rev, review_revision)
-                if key not in diff_cache:
-                    diff_cache[key] = diff_modified_ranges(task.repo_path, old_rev, review_revision)
-                return diff_cache[key]
+        def get_diff(old_rev: str | None) -> DiffRevisionState:
+            key = (old_rev, review_revision)
+            if key not in diff_cache:
+                diff_cache[key] = diff_modified_ranges(task.repo_path, old_rev, review_revision)
+            return diff_cache[key]
 
-            for old_rev in {*rev_by_round.values(), prev_completed_rev}:
-                get_diff(old_rev)
-            for ext in existing_list:
-                get_diff(rev_by_round.get(ext.last_round) or prev_completed_rev)
+        for old_rev in {*rev_by_round.values(), prev_completed_rev}:
+            get_diff(old_rev)
+        for ext in existing_list:
+            get_diff(rev_by_round.get(ext.last_round) or prev_completed_rev)
 
+        precomputed_assignments: list[tuple[int, int, MatchResult]] | None = None
+        precomputed_existing_sig: tuple[tuple[Any, ...], ...] | None = None
+        if resolved_judge is not None and incoming_list and existing_list:
+            precomputed_existing_sig = existing_sig
+            precomputed_assignments = match_finding_lists(
+                incoming_list,
+                existing_list,
+                diff_state_for_pair=lambda _inc_idx, ext_idx: get_diff(
+                    rev_by_round.get(existing_list[ext_idx].last_round) or prev_completed_rev
+                ),
+                same_snapshot=False,
+                semantic_judge=resolved_judge,
+            )
+
+        # Phase 3: re-acquire locks briefly for the atomic commit, re-reading fresh state.
+        with db.locked():
             with db.immediate_transaction():
+                fresh_runs = db.list_runs(task.id)
+                fresh_existing = db.list_findings(task.id)
+                if _existing_snapshot_signature(fresh_existing) != existing_sig:
+                    rev_by_round, prev_completed_rev = _collect_prior_revisions(
+                        db=db,
+                        task_id=task.id,
+                        runs=fresh_runs,
+                        current_run=None,
+                        fallback_prev_revision=fallback_prev_revision,
+                    )
+                max_syncable_run_round = max(
+                    (item.round_index for item in fresh_runs if _is_syncable_run(item)),
+                    default=0,
+                )
+                max_existing_round = max((ext.last_round for ext in fresh_existing), default=0)
+                synced_run_round = max_syncable_run_round if max_syncable_run_round > 0 else 0
+                if fresh_existing or max_syncable_run_round > 0:
+                    target_round = max(max_existing_round, max_syncable_run_round) + 1
+                else:
+                    target_round = 1
                 ordered_incoming, all_findings = FindingTracker._reconcile_in_tx(
                     db=db,
                     task=task,
@@ -560,6 +643,8 @@ class FindingTracker:
                     prev_completed_rev=prev_completed_rev,
                     get_diff=get_diff,
                     reconcile_absent=reconcile_absent,
+                    precomputed_assignments=precomputed_assignments,
+                    precomputed_existing_sig=precomputed_existing_sig,
                 )
                 return ordered_incoming, all_findings, target_round
 
@@ -570,6 +655,7 @@ class FindingTracker:
         task: Task,
         run: Run,
         all_runs: list[Run] | None = None,
+        semantic_judge: Any = UNSET,
     ) -> list[TrackedFinding]:
         """Idempotently reconcile a completed round's findings into SQLite ``findings``.
 
@@ -577,6 +663,7 @@ class FindingTracker:
         after upgrading a pre-P3 database), replays those earlier rounds first
         in ascending ``round_index`` order before reconciling ``run``.
         """
+        resolved_judge = _resolve_semantic_judge(semantic_judge, task=task)
         with db.locked():
             if not _is_syncable_run(run):
                 return db.list_findings(task.id)
@@ -594,46 +681,55 @@ class FindingTracker:
                 if last_synced < item.round_index < run.round_index and _is_syncable_run(item)
             ]
             earlier_unsynced.sort(key=lambda item: item.round_index)
-            for earlier in earlier_unsynced:
-                FindingTracker._sync_single_round_locked(
-                    db=db,
-                    task=task,
-                    run=earlier,
-                    runs=[r for r in runs if r.round_index <= earlier.round_index],
-                )
 
-            return FindingTracker._sync_single_round_locked(
+        for earlier in earlier_unsynced:
+            FindingTracker._sync_single_round(
                 db=db,
                 task=task,
-                run=run,
-                runs=runs,
+                run=earlier,
+                runs=[r for r in runs if r.round_index <= earlier.round_index],
+                semantic_judge=resolved_judge,
             )
 
+        return FindingTracker._sync_single_round(
+            db=db,
+            task=task,
+            run=run,
+            runs=runs,
+            semantic_judge=resolved_judge,
+        )
+
     @staticmethod
-    def _sync_single_round_locked(
+    def _sync_single_round(
         *,
         db: Database,
         task: Task,
         run: Run,
         runs: list[Run],
+        semantic_judge: Any = None,
     ) -> list[TrackedFinding]:
-        if not _is_syncable_run(run):
-            return db.list_findings(task.id)
-        if run.round_index <= db.get_synced_round(task.id):
-            return db.list_findings(task.id)
+        # Phase 1: short read-only snapshot under db.locked().
+        with db.locked():
+            if not _is_syncable_run(run):
+                return db.list_findings(task.id)
+            if run.round_index <= db.get_synced_round(task.id):
+                return db.list_findings(task.id)
 
-        rev_by_round, prev_completed_rev = _collect_prior_revisions(
-            db=db,
-            task_id=task.id,
-            runs=runs,
-            current_run=run,
-        )
+            rev_by_round, prev_completed_rev = _collect_prior_revisions(
+                db=db,
+                task_id=task.id,
+                runs=runs,
+                current_run=run,
+            )
+            existing_list = db.list_findings(task.id)
+            existing_sig = _existing_snapshot_signature(existing_list)
 
         curr_rev = run.review_revision
-        existing_list = db.list_findings(task.id)
         incoming_list = list(run.review_result.findings or [])
         now = run.ended_at or time.time()
 
+        # Phase 2: compute git diffs and semantic judge matches strictly OUTSIDE db.locked()
+        # and SQLite write transactions so concurrent readers never block.
         diff_cache: dict[tuple[str | None, str | None], DiffRevisionState] = {}
 
         def get_diff(old_rev: str | None) -> DiffRevisionState:
@@ -642,28 +738,63 @@ class FindingTracker:
                 diff_cache[key] = diff_modified_ranges(task.repo_path, old_rev, curr_rev)
             return diff_cache[key]
 
-        # Prime every diff before taking SQLite's cross-connection write lock.
         for old_rev in {*rev_by_round.values(), prev_completed_rev}:
             get_diff(old_rev)
         for ext in existing_list:
             get_diff(rev_by_round.get(ext.last_round) or prev_completed_rev)
 
-        with db.immediate_transaction():
-            if run.round_index <= db.get_synced_round(task.id):
-                return db.list_findings(task.id)
-            _ordered, all_findings = FindingTracker._reconcile_in_tx(
-                db=db,
-                task=task,
-                incoming_list=incoming_list,
-                target_round=run.round_index,
-                synced_round_to_store=run.round_index,
-                now=now,
-                rev_by_round=rev_by_round,
-                prev_completed_rev=prev_completed_rev,
-                get_diff=get_diff,
-                reconcile_absent=True,
+        precomputed_assignments: list[tuple[int, int, MatchResult]] | None = None
+        precomputed_existing_sig: tuple[tuple[Any, ...], ...] | None = None
+        if semantic_judge is not None and incoming_list and existing_list:
+            precomputed_existing_sig = existing_sig
+            precomputed_assignments = match_finding_lists(
+                incoming_list,
+                existing_list,
+                diff_state_for_pair=lambda _inc_idx, ext_idx: get_diff(
+                    rev_by_round.get(existing_list[ext_idx].last_round) or prev_completed_rev
+                ),
+                same_snapshot=False,
+                semantic_judge=semantic_judge,
             )
-            return all_findings
+
+        # Phase 3: atomic commit under db.locked() + BEGIN IMMEDIATE with idempotency re-check.
+        with db.locked():
+            with db.immediate_transaction():
+                if run.round_index <= db.get_synced_round(task.id):
+                    return db.list_findings(task.id)
+                _ordered, all_findings = FindingTracker._reconcile_in_tx(
+                    db=db,
+                    task=task,
+                    incoming_list=incoming_list,
+                    target_round=run.round_index,
+                    synced_round_to_store=run.round_index,
+                    now=now,
+                    rev_by_round=rev_by_round,
+                    prev_completed_rev=prev_completed_rev,
+                    get_diff=get_diff,
+                    reconcile_absent=True,
+                    precomputed_assignments=precomputed_assignments,
+                    precomputed_existing_sig=precomputed_existing_sig,
+                )
+                return all_findings
+
+    @staticmethod
+    def _sync_single_round_locked(
+        *,
+        db: Database,
+        task: Task,
+        run: Run,
+        runs: list[Run],
+        semantic_judge: Any = None,
+    ) -> list[TrackedFinding]:
+        """Backward-compatible entry point delegating to :meth:`_sync_single_round`."""
+        return FindingTracker._sync_single_round(
+            db=db,
+            task=task,
+            run=run,
+            runs=runs,
+            semantic_judge=semantic_judge,
+        )
 
     @staticmethod
     def backfill_task_findings(
@@ -671,8 +802,10 @@ class FindingTracker:
         db: Database,
         task: Task,
         rounds: list[Run] | None = None,
+        semantic_judge: Any = UNSET,
     ) -> list[TrackedFinding]:
         """Sync any unsynced completed rounds into SQLite ``findings`` (idempotent)."""
+        resolved_judge = _resolve_semantic_judge(semantic_judge, task=task)
         with db.locked():
             runs = rounds if rounds is not None else db.list_runs(task.id)
             last_synced = db.get_synced_round(task.id)
@@ -684,14 +817,16 @@ class FindingTracker:
             if not unsynced:
                 return db.list_findings(task.id)
             unsynced.sort(key=lambda r: r.round_index)
-            for run in unsynced:
-                FindingTracker._sync_single_round_locked(
-                    db=db,
-                    task=task,
-                    run=run,
-                    runs=[r for r in runs if r.round_index <= run.round_index],
-                )
-            return db.list_findings(task.id)
+
+        for run in unsynced:
+            FindingTracker._sync_single_round(
+                db=db,
+                task=task,
+                run=run,
+                runs=[r for r in runs if r.round_index <= run.round_index],
+                semantic_judge=resolved_judge,
+            )
+        return db.list_findings(task.id)
 
     @staticmethod
     def set_user_status(

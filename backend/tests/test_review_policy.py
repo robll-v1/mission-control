@@ -23,6 +23,43 @@ def test_shim_dir_is_prepended_to_path(tmp_path):
     assert env['AMC_STATIC_REVIEW'] == '1'
 
 
+def test_prepare_static_review_env_enforces_strict_allowlist_and_blocks_injection_extra_env(tmp_path):
+    env = prepare_static_review_env(
+        str(tmp_path),
+        base_env={
+            'PATH': '/usr/bin',
+            'HOME': '/home/dev',
+            'http_proxy': 'http://127.0.0.1:8080',
+            'ACME_INTERNAL_SECRET': 'must-drop',
+            'CUSTOM_CORP_TOKEN': 'must-drop',
+            'MY_PROD_DB_PASSWORD': 'must-drop',
+            'RANDOM_SENSITIVE_VAR': 'must-drop',
+            'OPENAI_API_KEY': 'must-drop-when-backend-unspecified',
+        },
+        extra_env={
+            'OPENCODE_DISABLE_PROJECT_CONFIG': 'true',
+            'LD_PRELOAD': '/tmp/evil.so',
+            'NODE_OPTIONS': '--require /tmp/evil.js',
+            'GIT_SSH_COMMAND': 'evil',
+        },
+    )
+    assert env['HOME'] == '/home/dev'
+    assert env['http_proxy'] == 'http://127.0.0.1:8080'
+    assert env['OPENCODE_DISABLE_PROJECT_CONFIG'] == 'true'
+    assert env['AMC_STATIC_REVIEW'] == '1'
+    for forbidden in (
+        'ACME_INTERNAL_SECRET',
+        'CUSTOM_CORP_TOKEN',
+        'MY_PROD_DB_PASSWORD',
+        'RANDOM_SENSITIVE_VAR',
+        'OPENAI_API_KEY',
+        'LD_PRELOAD',
+        'NODE_OPTIONS',
+        'GIT_SSH_COMMAND',
+    ):
+        assert forbidden not in env
+
+
 @pytest.mark.parametrize('command', ['npm', 'docker', 'python'])
 def test_blocked_command_resolves_to_the_shim(tmp_path, command):
     """On Windows an extensionless shim never matches PATHEXT, so the policy

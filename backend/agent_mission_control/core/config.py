@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import os
 import stat
 import sys
@@ -58,6 +59,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
     'validation': {
         'default_mode': 'standard',
         'checks': {},
+    },
+    'matching': {
+        'semantic_judge': False,
+        'semantic_backend': 'auto',
+        'semantic_model': '',
+        'semantic_timeout_sec': 20.0,
+        'semantic_max_pairs': 40,
+        'semantic_promote_confidence': 0.70,
+        'semantic_veto_confidence': 0.75,
     },
 }
 
@@ -256,6 +266,10 @@ def load_repo_config(repo_path: str) -> dict[str, Any]:
         elif isinstance(execution_cfg, dict) and 'allow_unsafe_pr_backend' in execution_cfg:
             project_cfg = copy.deepcopy(project_cfg)
             project_cfg['execution'].pop('allow_unsafe_pr_backend', None)
+        matching_cfg = project_cfg.get('matching')
+        if 'matching' in project_cfg and not isinstance(matching_cfg, dict):
+            project_cfg = copy.deepcopy(project_cfg)
+            project_cfg.pop('matching', None)
         merged = _deep_merge(merged, _without_unset_backend_values(project_cfg))
 
     return merged
@@ -570,6 +584,116 @@ def resolve_backend_config(
         'backend': resolved.agent,
         'model': resolved.model,
         'variant': resolved.reasoning,
+    }
+
+
+_SEMANTIC_BACKEND_ALIASES: dict[str, str] = {
+    'auto': 'auto',
+    'direct-api': 'direct-api',
+    'direct_api': 'direct-api',
+    'directapi': 'direct-api',
+    'claude': 'claude-code',
+    'claude-code': 'claude-code',
+    'claude_code': 'claude-code',
+    'codex': 'codex',
+}
+
+
+def _clamp_finite_float(value: Any, default: float, *, minimum: float, maximum: float) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+def _clamp_int_opt(value: Any, default: int, *, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+def resolve_semantic_matching_config(
+    repo_path: str | None = None,
+    *,
+    trust_repo_config: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Resolve effective LLM semantic finding matcher settings.
+
+    Precedence (highest to lowest):
+      ``AMC_SEMANTIC_MATCHER`` / ``AMC_SEMANTIC_MATCHER_*`` env
+      > repo ``.amc.yaml`` (ONLY when ``trust_repo_config=True``)
+      > global ``config.yaml``
+      > ``DEFAULT_CONFIG['matching']`` (disabled by default)
+    """
+    if repo_path and trust_repo_config:
+        merged = load_repo_config(repo_path)
+    else:
+        merged = copy.deepcopy(DEFAULT_CONFIG)
+        global_cfg = load_global_config()
+        if global_cfg:
+            merged = _deep_merge(merged, _without_unset_backend_values(global_cfg))
+
+    section = merged.get('matching', {})
+    if not isinstance(section, dict):
+        section = {}
+
+    enabled = section.get('semantic_judge') is True
+    raw_backend = str(section.get('semantic_backend', 'auto') or 'auto').strip().lower()
+    backend = _SEMANTIC_BACKEND_ALIASES.get(raw_backend, 'auto')
+    model = _clean_opt(section.get('semantic_model'))
+    timeout_sec = _clamp_finite_float(
+        section.get('semantic_timeout_sec', 20.0), 20.0, minimum=1.0, maximum=120.0
+    )
+    max_pairs = _clamp_int_opt(
+        section.get('semantic_max_pairs', 40), 40, minimum=1, maximum=200
+    )
+    promote_conf = _clamp_finite_float(
+        section.get('semantic_promote_confidence', 0.70), 0.70, minimum=0.50, maximum=1.0
+    )
+    veto_conf = _clamp_finite_float(
+        section.get('semantic_veto_confidence', 0.75), 0.75, minimum=0.50, maximum=1.0
+    )
+
+    env_map = os.environ if env is None else env
+    raw_toggle = str(env_map.get('AMC_SEMANTIC_MATCHER', '') or '').strip().lower()
+    if raw_toggle in _TRUTHY_ENV_VALUES:
+        enabled = True
+    elif raw_toggle in _FALSY_ENV_VALUES:
+        enabled = False
+    elif raw_toggle in _SEMANTIC_BACKEND_ALIASES and raw_toggle != 'auto':
+        enabled = True
+        backend = _SEMANTIC_BACKEND_ALIASES[raw_toggle]
+
+    raw_env_backend = str(env_map.get('AMC_SEMANTIC_MATCHER_BACKEND', '') or '').strip().lower()
+    if raw_env_backend in _SEMANTIC_BACKEND_ALIASES:
+        backend = _SEMANTIC_BACKEND_ALIASES[raw_env_backend]
+
+    env_model = _clean_opt(env_map.get('AMC_SEMANTIC_MATCHER_MODEL'))
+    if env_model:
+        model = env_model
+
+    raw_env_timeout = env_map.get('AMC_SEMANTIC_MATCHER_TIMEOUT')
+    if raw_env_timeout is not None and str(raw_env_timeout).strip():
+        timeout_sec = _clamp_finite_float(raw_env_timeout, timeout_sec, minimum=1.0, maximum=120.0)
+
+    return {
+        'enabled': enabled,
+        'backend': backend,
+        'model': model,
+        'timeout_sec': timeout_sec,
+        'max_pairs': max_pairs,
+        'promote_confidence': promote_conf,
+        'veto_confidence': veto_conf,
     }
 
 
