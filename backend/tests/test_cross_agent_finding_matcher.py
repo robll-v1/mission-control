@@ -2055,3 +2055,68 @@ def test_pure_cjk_shifted_line_cross_round_tracks_while_same_snapshot_rejects(tm
         assert f2[0].status == FindingStatus.PERSISTENT
     finally:
         db.close()
+
+
+def test_hybrid_semantic_judge_integration_bridges_zero_overlap_across_tracker_and_jury(tmp_path):
+    """Cross-consumer check: injecting LLMSemanticFindingJudge into FindingTracker and
+    merge_jury_findings bridges zero-overlap EN <-> zh-CN findings while keeping heuristic
+    default strictly deterministic when semantic_judge is disabled.
+    """
+    from agent_mission_control.services.semantic_matcher import LLMSemanticFindingJudge
+
+    en_f = ReviewFinding(
+        severity='high', category='reliability', path='worker/pool.py', line=40,
+        summary='Checkout leaves worker slot unreturned on serialization failure',
+        detail='Early exception return skips releasing the acquired slot.',
+    )
+    zh_f = ReviewFinding(
+        severity='medium', category='', path='worker/pool.py', line=44,
+        summary='连接池耗尽',
+        detail='异常分支直接退出，句柄没有归还。',
+    )
+
+    # Default (semantic judge off): heuristic alone stays separate
+    assert score_finding_pair(zh_f, en_f, same_snapshot=True).matched is False
+    assert len(merge_jury_findings('codex', [en_f], 'claude-code', [zh_f])) == 2
+
+    judge = LLMSemanticFindingJudge(
+        invoke_fn=lambda _prompt: json.dumps({
+            'pairs': [{
+                'pair_id': 'p0',
+                'same_bug': True,
+                'confidence': 0.92,
+                'reason': 'Same pool slot leak on exception exit.',
+            }]
+        })
+    )
+
+    # Blind Jury merge promotes to 2/2 consensus
+    merged = merge_jury_findings('codex', [en_f], 'claude-code', [zh_f], semantic_judge=judge)
+    assert len(merged) == 1
+    assert set(merged[0][1]) == {'codex', 'claude-code'}
+
+    # FindingTracker preserves original identity across rounds
+    db = Database(str(tmp_path / 'hybrid_cross_consumer.db'))
+    mission = MissionEngine(db)
+    task = mission.create_task(title='Hybrid semantic check', repo_path=str(tmp_path), backend='codex')
+    try:
+        r1 = Run(
+            task_id=task.id, backend='codex', round_index=1, status='completed',
+            started_at=1.0, ended_at=2.0,
+            review_result=ReviewResult(verdict=ReviewVerdict.CONCERNS, parse_mode='json', findings=[en_f]),
+        )
+        r2 = Run(
+            task_id=task.id, backend='claude-code', round_index=2, status='completed',
+            started_at=3.0, ended_at=4.0,
+            review_result=ReviewResult(verdict=ReviewVerdict.CONCERNS, parse_mode='json', findings=[zh_f]),
+        )
+        db.save_run(r1)
+        db.save_run(r2)
+        f1 = FindingTracker.sync_round(db=db, task=task, run=r1, semantic_judge=judge)
+        f2 = FindingTracker.sync_round(db=db, task=task, run=r2, semantic_judge=judge)
+        assert len(f1) == 1 and len(f2) == 1
+        assert f2[0].id == f1[0].id
+        assert f2[0].fingerprint == f1[0].fingerprint
+        assert f2[0].status == FindingStatus.PERSISTENT
+    finally:
+        db.close()

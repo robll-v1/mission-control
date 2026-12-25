@@ -12,14 +12,22 @@ Zero database, subprocess, HTTP, or MCP dependencies.
 from __future__ import annotations
 
 import hashlib
+import logging
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
+
+logger = logging.getLogger(__name__)
 
 MATCH_THRESHOLD = 0.60
+EXACT_FAST_PATH_SCORE = 0.90
 DEFAULT_PROXIMITY_WINDOW = 15
+DEFAULT_SEMANTIC_PROMOTE_CONFIDENCE = 0.70
+DEFAULT_SEMANTIC_VETO_CONFIDENCE = 0.75
+DEFAULT_MAX_SEMANTIC_PAIRS = 40
 
 SEVERITY_RANK: dict[str, int] = {
     'critical': 4,
@@ -402,6 +410,44 @@ class MatchResult:
     category_relation: str = 'neutral'
     shared_symbols: tuple[str, ...] = ()
     title_similarity: float = 0.0
+
+
+@dataclass(frozen=True)
+class SemanticPairCandidate:
+    """Ambiguous same-file/renamed-file finding pair queued for semantic equivalence judgment."""
+    pair_id: str
+    existing: FindingDescriptor
+    incoming: FindingDescriptor
+    file_renamed: bool = False
+    projected_line_diff: int | None = None
+    heuristic_score: float = 0.0
+    same_snapshot: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.existing, FindingDescriptor):
+            object.__setattr__(self, 'existing', describe_finding(self.existing))
+        if not isinstance(self.incoming, FindingDescriptor):
+            object.__setattr__(self, 'incoming', describe_finding(self.incoming))
+
+
+@dataclass(frozen=True)
+class SemanticJudgment:
+    """Structured equivalence verdict returned by a semantic finding judge."""
+    pair_id: str
+    same_bug: bool
+    confidence: float
+    reason: str = ''
+
+
+@runtime_checkable
+class SemanticFindingJudge(Protocol):
+    """Protocol for batched LLM-backed (or test-double) finding equivalence judges."""
+
+    def judge_pairs(
+        self,
+        candidates: Sequence[SemanticPairCandidate],
+    ) -> Mapping[str, SemanticJudgment]:
+        ...
 
 
 # ---------------------------------------------------------------------------
@@ -1294,6 +1340,104 @@ def findings_match(
     ).matched
 
 
+def _safe_confidence_threshold(raw: Any, default: float) -> float:
+    if isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return max(0.0, min(1.0, val))
+
+
+def _resolve_max_semantic_pairs(semantic_judge: Any, requested: int) -> int:
+    judge_cap = getattr(semantic_judge, 'max_pairs', None)
+    if not isinstance(judge_cap, bool) and isinstance(judge_cap, int) and judge_cap > 0:
+        limit = min(requested, judge_cap)
+    else:
+        limit = requested
+    return max(1, min(200, int(limit)))
+
+
+def _is_ambiguous_semantic_candidate(
+    res: MatchResult,
+    *,
+    file_renamed: bool,
+    same_snapshot: bool,
+    max_proximity_window: int,
+) -> bool:
+    """Return True when a same-file/renamed-file pair warrants batched semantic judgment."""
+    if res.reason == 'different_file':
+        return False
+    # Any non-exact heuristic match is included so the semantic judge can veto false merges.
+    if res.matched:
+        return True
+    if res.line_diff is None or res.same_hunk:
+        return True
+    if same_snapshot:
+        same_snap_window = max(max_proximity_window * 2, 35)
+        return res.line_diff <= same_snap_window
+    cross_round_window = max(max_proximity_window * 10, 150)
+    return file_renamed or res.line_diff <= cross_round_window or res.score >= 0.25
+
+
+def _apply_semantic_judgment(
+    res: MatchResult,
+    judgment: Any,
+    *,
+    promote_threshold: float,
+    veto_threshold: float,
+) -> MatchResult:
+    """Combine a heuristic MatchResult with a validated SemanticJudgment (fail-safe)."""
+    if judgment is None:
+        return res
+    same_bug = getattr(judgment, 'same_bug', None)
+    raw_conf = getattr(judgment, 'confidence', None)
+    if not isinstance(same_bug, bool):
+        return res
+    if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
+        return res
+    confidence = float(raw_conf)
+    if not math.isfinite(confidence):
+        return res
+    confidence = max(0.0, min(1.0, confidence))
+
+    if same_bug and confidence >= promote_threshold:
+        span = max(1e-6, 1.0 - promote_threshold)
+        norm_conf = max(0.0, min(1.0, (confidence - promote_threshold) / span))
+        semantic_score = 0.72 + 0.20 * norm_conf + 0.02 * min(max(res.score, 0.0), 1.0)
+        if res.line_diff is not None:
+            semantic_score = max(0.72, semantic_score - min(res.line_diff, 500) / 50000.0)
+        promoted_score = round(min(0.94, max(res.score, semantic_score)), 6)
+        return MatchResult(
+            score=promoted_score,
+            matched=True,
+            reason='semantic_judge_match',
+            line_diff=res.line_diff,
+            same_hunk=res.same_hunk,
+            category_relation=res.category_relation,
+            shared_symbols=res.shared_symbols,
+            title_similarity=res.title_similarity,
+        )
+
+    if (not same_bug) and confidence >= veto_threshold:
+        return MatchResult(
+            score=0.0,
+            matched=False,
+            reason='semantic_judge_veto',
+            line_diff=res.line_diff,
+            same_hunk=res.same_hunk,
+            category_relation=res.category_relation,
+            shared_symbols=res.shared_symbols,
+            title_similarity=res.title_similarity,
+        )
+
+    # Low-confidence judgment: conservatively keep deterministic heuristic verdict.
+    return res
+
+
 def match_finding_lists(
     incoming_list: Sequence[Any],
     existing_list: Sequence[Any],
@@ -1302,35 +1446,185 @@ def match_finding_lists(
     diff_state_for_pair: Callable[[int, int], DiffRevisionState | None] | None = None,
     same_snapshot: bool = False,
     max_proximity_window: int = DEFAULT_PROXIMITY_WINDOW,
+    semantic_judge: SemanticFindingJudge | None = None,
+    max_semantic_pairs: int = DEFAULT_MAX_SEMANTIC_PAIRS,
 ) -> list[tuple[int, int, MatchResult]]:
     """Globally optimal greedy 1-to-1 matching between two finding sequences.
 
     Sorts all matched ``(incoming_idx, existing_idx)`` candidate pairs by
     descending score (deterministic tiebreak by indices) so reordering findings
     within a round never swaps tracked identities.
+
+    When ``semantic_judge`` is supplied, exact fingerprint matches (score >= 0.90)
+    and unrelated-file pairs stay on 0ms deterministic fast paths (0 tokens),
+    while all remaining ambiguous same-file / renamed-file pairs are evaluated in
+    ONE batched ``semantic_judge.judge_pairs(...)`` call with 100% fail-safe
+    fallback to the deterministic heuristic on error or timeout.
     """
-    scored_pairs: list[tuple[float, int, int, MatchResult]] = []
-    for inc_idx, inc in enumerate(incoming_list):
-        for ext_idx, ext in enumerate(existing_list):
+    if not incoming_list or not existing_list:
+        return []
+
+    # Pure deterministic fast path when no semantic judge is configured.
+    if semantic_judge is None:
+        scored_pairs: list[tuple[float, int, int, MatchResult]] = []
+        for inc_idx, inc in enumerate(incoming_list):
+            for ext_idx, ext in enumerate(existing_list):
+                pair_diff = diff_state_for_pair(inc_idx, ext_idx) if diff_state_for_pair is not None else diff_state
+                res = score_finding_pair(
+                    inc,
+                    ext,
+                    diff_state=pair_diff,
+                    same_snapshot=same_snapshot,
+                    max_proximity_window=max_proximity_window,
+                )
+                if res.matched:
+                    scored_pairs.append((res.score, inc_idx, ext_idx, res))
+
+        scored_pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
+        matched_inc: set[int] = set()
+        matched_ext: set[int] = set()
+        assignments: list[tuple[int, int, MatchResult]] = []
+        for _score, inc_idx, ext_idx, res in scored_pairs:
+            if inc_idx in matched_inc or ext_idx in matched_ext:
+                continue
+            matched_inc.add(inc_idx)
+            matched_ext.add(ext_idx)
+            assignments.append((inc_idx, ext_idx, res))
+        return assignments
+
+    # Hybrid path: deterministic fast paths + single batched semantic judge call.
+    inc_descs = [describe_finding(inc) for inc in incoming_list]
+    ext_descs = [describe_finding(ext) for ext in existing_list]
+
+    exact_pairs: list[tuple[float, int, int, MatchResult]] = []
+    pair_meta: dict[tuple[int, int], tuple[MatchResult, bool]] = {}
+
+    for inc_idx, inc_desc in enumerate(inc_descs):
+        for ext_idx, ext_desc in enumerate(ext_descs):
             pair_diff = diff_state_for_pair(inc_idx, ext_idx) if diff_state_for_pair is not None else diff_state
             res = score_finding_pair(
-                inc,
-                ext,
+                inc_desc,
+                ext_desc,
                 diff_state=pair_diff,
                 same_snapshot=same_snapshot,
                 max_proximity_window=max_proximity_window,
             )
-            if res.matched:
-                scored_pairs.append((res.score, inc_idx, ext_idx, res))
+            if res.matched and res.reason == 'exact_identity' and res.score >= EXACT_FAST_PATH_SCORE:
+                exact_pairs.append((res.score, inc_idx, ext_idx, res))
+                continue
+            if res.reason == 'different_file':
+                continue
+            renamed_to = pair_diff.renames.get(ext_desc.path) if (pair_diff is not None and ext_desc.path) else None
+            file_renamed = bool(
+                renamed_to and inc_desc.path and inc_desc.path == renamed_to and inc_desc.path != ext_desc.path
+            )
+            pair_meta[(inc_idx, ext_idx)] = (res, file_renamed)
 
-    scored_pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
-    matched_inc: set[int] = set()
-    matched_ext: set[int] = set()
-    assignments: list[tuple[int, int, MatchResult]] = []
-    for _score, inc_idx, ext_idx, res in scored_pairs:
-        if inc_idx in matched_inc or ext_idx in matched_ext:
+    # 1. Lock 0ms exact fingerprint identity matches 1-to-1 first (0 LLM tokens).
+    exact_pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
+    locked_inc: set[int] = set()
+    locked_ext: set[int] = set()
+    assignments = []
+    for _score, inc_idx, ext_idx, res in exact_pairs:
+        if inc_idx in locked_inc or ext_idx in locked_ext:
             continue
-        matched_inc.add(inc_idx)
-        matched_ext.add(ext_idx)
+        locked_inc.add(inc_idx)
+        locked_ext.add(ext_idx)
         assignments.append((inc_idx, ext_idx, res))
+
+    # 2. Collect all remaining ambiguous same-file / renamed-file candidates.
+    candidate_records: list[tuple[int, int, MatchResult, bool]] = []
+    for (inc_idx, ext_idx), (res, file_renamed) in pair_meta.items():
+        if inc_idx in locked_inc or ext_idx in locked_ext:
+            continue
+        if _is_ambiguous_semantic_candidate(
+            res,
+            file_renamed=file_renamed,
+            same_snapshot=same_snapshot,
+            max_proximity_window=max_proximity_window,
+        ):
+            candidate_records.append((inc_idx, ext_idx, res, file_renamed))
+
+    # Prioritize heuristic matches (for veto check), then same-hunk / closest lines / highest score.
+    cap = _resolve_max_semantic_pairs(semantic_judge, max_semantic_pairs)
+    candidate_records.sort(
+        key=lambda rec: (
+            0 if rec[2].matched else 1,
+            0 if rec[2].same_hunk else 1,
+            rec[2].line_diff if rec[2].line_diff is not None else 10,
+            -rec[2].score,
+            rec[0],
+            rec[1],
+        )
+    )
+    selected_records = candidate_records[:cap]
+
+    judgments_by_pair: dict[tuple[int, int], Any] = {}
+    if selected_records:
+        candidates: list[SemanticPairCandidate] = []
+        id_to_pair: dict[str, tuple[int, int]] = {}
+        for idx, (inc_idx, ext_idx, res, file_renamed) in enumerate(selected_records):
+            pid = f'p{idx}'
+            id_to_pair[pid] = (inc_idx, ext_idx)
+            candidates.append(
+                SemanticPairCandidate(
+                    pair_id=pid,
+                    existing=ext_descs[ext_idx],
+                    incoming=inc_descs[inc_idx],
+                    file_renamed=file_renamed,
+                    projected_line_diff=res.line_diff,
+                    heuristic_score=res.score,
+                    same_snapshot=same_snapshot,
+                )
+            )
+        try:
+            raw_judgments = semantic_judge.judge_pairs(candidates)
+            if isinstance(raw_judgments, Mapping):
+                for pid, judgment in raw_judgments.items():
+                    pair_key = id_to_pair.get(str(pid))
+                    if pair_key is not None:
+                        judgments_by_pair[pair_key] = judgment
+        except Exception as exc:
+            logger.warning(
+                'Semantic finding judge failed (%s); falling back to deterministic heuristic matching',
+                exc.__class__.__name__,
+            )
+
+    promote_threshold = _safe_confidence_threshold(
+        getattr(semantic_judge, 'promote_confidence', DEFAULT_SEMANTIC_PROMOTE_CONFIDENCE),
+        DEFAULT_SEMANTIC_PROMOTE_CONFIDENCE,
+    )
+    veto_threshold = _safe_confidence_threshold(
+        getattr(semantic_judge, 'veto_confidence', DEFAULT_SEMANTIC_VETO_CONFIDENCE),
+        DEFAULT_SEMANTIC_VETO_CONFIDENCE,
+    )
+
+    # 3. Combine heuristic scores with high-confidence semantic promotions and vetoes.
+    remaining_scored: list[tuple[float, int, int, MatchResult]] = []
+    for (inc_idx, ext_idx), (res, _file_renamed) in pair_meta.items():
+        if inc_idx in locked_inc or ext_idx in locked_ext:
+            continue
+        judgment = judgments_by_pair.get((inc_idx, ext_idx))
+        final_res = (
+            _apply_semantic_judgment(
+                res,
+                judgment,
+                promote_threshold=promote_threshold,
+                veto_threshold=veto_threshold,
+            )
+            if judgment is not None
+            else res
+        )
+        if final_res.matched:
+            remaining_scored.append((final_res.score, inc_idx, ext_idx, final_res))
+
+    remaining_scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+    for _score, inc_idx, ext_idx, res in remaining_scored:
+        if inc_idx in locked_inc or ext_idx in locked_ext:
+            continue
+        locked_inc.add(inc_idx)
+        locked_ext.add(ext_idx)
+        assignments.append((inc_idx, ext_idx, res))
+
+    assignments.sort(key=lambda item: (-item[2].score, item[0], item[1]))
     return assignments

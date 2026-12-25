@@ -33,6 +33,7 @@ from agent_mission_control.core.config import (
     UNSET,
     SettingsResolver,
     UnsafePRBackendError,
+    _UnsetType,
     ensure_pr_backend_safe,
     is_unsafe_pr_backend_allowed,
 )
@@ -76,6 +77,7 @@ from agent_mission_control.core.verification_protocol import (
 from agent_mission_control.core.worktree import WorktreeManager
 from agent_mission_control.services.artifact_store import ArtifactStore
 from agent_mission_control.services.review_result_service import ReviewResultService
+from agent_mission_control.services.semantic_matcher import build_semantic_judge_from_config
 
 logger = logging.getLogger(__name__)
 
@@ -139,9 +141,21 @@ def merge_jury_findings(
     findings_a: list[ReviewFinding],
     juror_b: str,
     findings_b: list[ReviewFinding],
+    *,
+    semantic_judge: Any = UNSET,
 ) -> list[tuple[ReviewFinding, list[str]]]:
     """Pure cross-juror merge returning ``(canonical_finding, [reporting_jurors])``."""
-    assignments = match_finding_lists(findings_a, findings_b, same_snapshot=True)
+    resolved_judge = (
+        build_semantic_judge_from_config(None, trust_repo_config=False)
+        if isinstance(semantic_judge, _UnsetType)
+        else semantic_judge
+    )
+    assignments = match_finding_lists(
+        findings_a,
+        findings_b,
+        same_snapshot=True,
+        semantic_judge=resolved_judge,
+    )
     match_for_a: dict[int, int] = {idx_a: idx_b for idx_a, idx_b, _res in assignments}
     matched_b: set[int] = set(match_for_a.values())
     merged: list[tuple[ReviewFinding, list[str]]] = []
@@ -185,6 +199,7 @@ class BlindJuryService:
         adapter_factory: Callable[..., RunnerAdapter] | None = None,
         detect_all_fn: Callable[[], list[Any]] | None = None,
         allow_unsafe_pr_backend: bool | None = None,
+        semantic_judge: Any = UNSET,
     ):
         self.db = db
         self.mission = mission
@@ -196,6 +211,7 @@ class BlindJuryService:
         self.adapter_factory = adapter_factory
         self._detect_all = detect_all_fn or BackendDetector.detect_all
         self.allow_unsafe_pr_backend = allow_unsafe_pr_backend
+        self.semantic_judge = semantic_judge
 
         self._lock = threading.Lock()
         self._active: dict[str, _ActiveJury] = {}
@@ -218,6 +234,14 @@ class BlindJuryService:
         if accepts_varkw or '_resolved' in params:
             kwargs['_resolved'] = True
         return self.adapter_factory(settings.agent, **kwargs)
+
+    def _resolve_semantic_judge(self, task: Task) -> Any:
+        if not isinstance(self.semantic_judge, _UnsetType):
+            return self.semantic_judge
+        return build_semantic_judge_from_config(
+            task.repo_path,
+            trust_repo_config=(getattr(task, 'source_type', '') != 'pull_request'),
+        )
 
     def _effective_allow_unsafe(self, override: bool | None) -> bool | None:
         if override is not None:
@@ -905,7 +929,14 @@ class BlindJuryService:
 
             findings_a = list(outcome_a.result.findings) if outcome_a.result else []
             findings_b = list(outcome_b.result.findings) if outcome_b.result else []
-            merged = merge_jury_findings(juror_a, findings_a, juror_b, findings_b)
+            effective_semantic_judge = self._resolve_semantic_judge(task)
+            merged = merge_jury_findings(
+                juror_a,
+                findings_a,
+                juror_b,
+                findings_b,
+                semantic_judge=effective_semantic_judge,
+            )
 
             # Reconcile merged findings through FindingTracker so prior findings
             # match via the shared matcher (preserving id/fingerprint/first_round,
@@ -926,6 +957,7 @@ class BlindJuryService:
                 review_revision=revision,
                 reconcile_absent=both_jurors_complete,
                 now=now,
+                semantic_judge=effective_semantic_judge,
             )
 
             indep_attestations: list[FindingAttestation] = []
