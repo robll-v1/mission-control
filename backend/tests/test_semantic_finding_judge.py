@@ -99,8 +99,10 @@ class _StaticJuryAdapter(RunnerAdapter):
         return sys.executable
 
     def make_command(self, *, task, prompt: str) -> list[str]:
-        body = json.dumps(self._payload, ensure_ascii=False)
-        line = json.dumps({'type': 'text', 'part': {'text': f'```json\n{body}\n```'}}, ensure_ascii=False)
+        # Keep serialized payload pure ASCII (\uXXXX escapes) so child stdout
+        # never hits UnicodeEncodeError on Windows cp1252 pipes.
+        body = json.dumps(self._payload)
+        line = json.dumps({'type': 'text', 'part': {'text': f'```json\n{body}\n```'}})
         return [sys.executable, '-c', f'print({line!r}, flush=True)']
 
 
