@@ -8,14 +8,17 @@ import shlex
 from typing import Any
 
 from agent_mission_control.adapters.base import (
+    MAX_ERROR_MESSAGE_CHARS,
     AdapterEvent,
     RunnerAdapter,
+    categorize_cli_error,
+    redact_secrets,
     resolve_executable,
     validate_model_name,
     validate_reasoning_level,
 )
-from agent_mission_control.core.models import Task
 from agent_mission_control.core.command_guard import BLOCKED_MARKER, forbidden_command_reason
+from agent_mission_control.core.models import Task
 
 _SHELLS = {'bash', 'zsh', 'sh', 'dash'}
 
@@ -35,10 +38,20 @@ def _shell_script(command: str) -> str:
     return command
 
 
+def _safe_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    return 0
+
+
 class CodexAdapter(RunnerAdapter):
     name = 'codex'
     executable = 'codex'
     supports_reasoning = True
+    doctor_timeout_sec = 15
+    probe_timeout_sec = 30
 
     def __init__(self, model: str | None = None, variant: str | None = None, reasoning: str | None = None):
         self.model = validate_model_name(model)
@@ -92,7 +105,7 @@ class CodexAdapter(RunnerAdapter):
         try:
             obj = json.loads(stripped)
         except json.JSONDecodeError:
-            return [AdapterEvent(kind='agent.text', payload={'text': stripped})]
+            return [AdapterEvent(kind='agent.text', payload={'text': stripped.replace('\x00', '')})]
         if not isinstance(obj, dict):
             return []
 
@@ -117,7 +130,7 @@ class CodexAdapter(RunnerAdapter):
             usage = obj.get('usage') if isinstance(obj.get('usage'), dict) else {}
             return [AdapterEvent(kind='agent.step_finish', payload={
                 'reason': 'turn_completed',
-                'token_total': (usage.get('input_tokens') or 0) + (usage.get('output_tokens') or 0),
+                'token_total': _safe_int(usage.get('input_tokens')) + _safe_int(usage.get('output_tokens')),
                 'token_output': usage.get('output_tokens'),
                 'token_reasoning': usage.get('reasoning_output_tokens'),
             })]
@@ -126,25 +139,42 @@ class CodexAdapter(RunnerAdapter):
             # Without this a failed turn (bad model name, auth, quota) left a
             # failed round with no reason anywhere in the events.
             error = obj.get('error') if isinstance(obj.get('error'), dict) else {}
-            return [AdapterEvent(kind='agent.error', level='error', payload={
+            raw_msg = str(error.get('message') or 'turn failed')
+            safe_msg = self._truncate(redact_secrets(raw_msg), MAX_ERROR_MESSAGE_CHARS)
+            status_code = error.get('status') if isinstance(error.get('status'), int) else None
+            payload = {
                 'error_type': 'turn.failed',
-                'error_message': str(error.get('message') or 'turn failed'),
-            })]
+                'error_message': safe_msg,
+            }
+            category = categorize_cli_error(
+                safe_msg,
+                error_type=str(error.get('type') or error.get('code') or ''),
+                status_code=status_code,
+            )
+            if category:
+                payload['error_category'] = category
+            return [AdapterEvent(kind='agent.error', level='error', payload=payload)]
 
         if msg_type == 'error':
             # Also used for transient "Reconnecting... 1/5" notices; a fatal
             # error is followed by turn.failed or a non-zero exit.
-            return [AdapterEvent(kind='agent.error', level='warning', payload={
+            raw_msg = str(obj.get('message') or '')
+            safe_msg = self._truncate(redact_secrets(raw_msg), MAX_ERROR_MESSAGE_CHARS)
+            payload = {
                 'error_type': 'stream',
-                'error_message': str(obj.get('message') or ''),
-            })]
+                'error_message': safe_msg,
+            }
+            category = categorize_cli_error(safe_msg)
+            if category:
+                payload['error_category'] = category
+            return [AdapterEvent(kind='agent.error', level='warning', payload=payload)]
 
         return []
 
     def _item_events(self, item: dict[str, Any]) -> list[AdapterEvent]:
         item_type = item.get('type', '')
         if item_type == 'agent_message':
-            text = str(item.get('text') or '').strip()
+            text = str(item.get('text') or '').replace('\x00', '').strip()
             if not text:
                 return []
             payload: dict[str, Any] = {'text': text}
@@ -165,14 +195,14 @@ class CodexAdapter(RunnerAdapter):
                 'warning_reason': 'MCP tools run outside the codex read-only sandbox',
             }
             if error.get('message'):
-                payload['output_preview'] = self._truncate(str(error['message']), 260)
+                payload['output_preview'] = self._truncate(redact_secrets(str(error['message'])), 260)
             return [AdapterEvent(kind='agent.tool_use', level='warning', payload=payload)]
         if item_type == 'web_search':
             return [AdapterEvent(kind='agent.tool_use', level='warning', payload={
                 'tool': 'web_search',
                 'status': 'completed',
                 'title': 'web search',
-                'query': str(item.get('query') or ''),
+                'query': self._truncate(str(item.get('query') or ''), 220),
                 'warning_reason': 'web search during a static review',
             })]
         if item_type == 'file_change':
@@ -188,8 +218,12 @@ class CodexAdapter(RunnerAdapter):
         if item_type == 'error':
             message = str(item.get('message') or '').strip()
             if message:
-                return [AdapterEvent(kind='agent.error', level='warning',
-                                     payload={'error_type': 'item', 'error_message': message})]
+                safe_msg = self._truncate(redact_secrets(message), MAX_ERROR_MESSAGE_CHARS)
+                payload = {'error_type': 'item', 'error_message': safe_msg}
+                category = categorize_cli_error(safe_msg)
+                if category:
+                    payload['error_category'] = category
+                return [AdapterEvent(kind='agent.error', level='warning', payload=payload)]
         # reasoning and todo_list are not needed to follow or judge a review.
         return []
 
@@ -197,21 +231,28 @@ class CodexAdapter(RunnerAdapter):
         command = str(item.get('command') or '').strip()
         output = str(item.get('aggregated_output') or '').strip()
         exit_code = item.get('exit_code')
+        status = item.get('status')
         payload: dict[str, Any] = {
             'tool': 'bash',
-            'status': item.get('status'),
+            'status': status,
             'title': 'command',
             'command_preview': self._truncate(command, 220),
             'exit_code': exit_code,
         }
         if output:
-            payload['output_preview'] = self._truncate(output, 360)
+            payload['output_preview'] = self._truncate(redact_secrets(output), 360)
         level = 'info'
-        reason = forbidden_command_reason(_shell_script(command))
+        reason = forbidden_command_reason(_shell_script(command)) or forbidden_command_reason(command)
         if reason or BLOCKED_MARKER in output:
             payload['policy_violation'] = True
             payload['warning_reason'] = reason or 'command was blocked by static review policy'
             level = 'error'
+        elif str(status or '').lower() in ('cancelled', 'canceled') or exit_code in (130, 143, -2, -15):
+            payload['warning_reason'] = 'command was cancelled'
+            level = 'warning'
+        elif exit_code == 124 or 'timeout' in output.lower() or 'timed out' in output.lower():
+            payload['warning_reason'] = 'command timed out'
+            level = 'warning'
         elif isinstance(exit_code, int) and exit_code != 0:
             payload['warning_reason'] = 'command exited non-zero'
             level = 'warning'

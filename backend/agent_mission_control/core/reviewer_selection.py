@@ -20,14 +20,20 @@ AGENT_ALIASES: dict[str, str] = {
     'claude': 'claude-code',
     'claude-code': 'claude-code',
     'claude_code': 'claude-code',
+    'claude-cli': 'claude-code',
+    'claude_cli': 'claude-code',
     'codex': 'codex',
     'codex-cli': 'codex',
     'codex_cli': 'codex',
+    'openai-codex': 'codex',
     'opencode': 'opencode',
     'open-code': 'opencode',
+    'open_code': 'opencode',
     'copilot': 'copilot',
     'gh-copilot': 'copilot',
+    'gh_copilot': 'copilot',
     'github-copilot': 'copilot',
+    'github_copilot': 'copilot',
 }
 
 
